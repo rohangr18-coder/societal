@@ -89,6 +89,15 @@ export const VolunteerClusterMap: React.FC<VolunteerClusterMapProps> = ({
     lng: volunteerLng,
   });
   const [activeZoom, setActiveZoom] = useState<number>(12);
+  const [quotaExceeded, setQuotaExceeded] = useState<boolean>(
+    () => typeof window !== 'undefined' && Boolean((window as any).__GMP_QUOTA_EXCEEDED__)
+  );
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
 
   // Device GPS
   const {
@@ -197,8 +206,10 @@ export const VolunteerClusterMap: React.FC<VolunteerClusterMapProps> = ({
   const leafletInstanceRef = useRef<L.Map | null>(null);
   const leafletLayerRef = useRef<L.LayerGroup | null>(null);
 
-  // Leaflet Fallback renderer if Google Maps is not provisioned
-  const isGoogleMapsAvailable = Boolean(GOOGLE_MAPS_API_KEY && GOOGLE_MAPS_API_KEY.length > 10);
+  // Leaflet Fallback renderer if Google Maps is not provisioned or quota exceeded
+  const isGoogleMapsAvailable = Boolean(
+    !quotaExceeded && GOOGLE_MAPS_API_KEY && GOOGLE_MAPS_API_KEY.length > 10
+  );
 
   useEffect(() => {
     if (isGoogleMapsAvailable || !leafletMapRef.current) return;

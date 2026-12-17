@@ -690,7 +690,7 @@ export async function cancelVolunteerCollection(
         volRef,
         {
           userId: volunteerUid,
-          fullName: volunteerName,
+          fullName: volunteerName || 'Volunteer Courier',
           activeAssignmentId: '',
           updatedAt: now,
         },

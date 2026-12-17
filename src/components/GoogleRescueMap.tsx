@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense, lazy } from 'react';
 import {
   APIProvider,
   Map,
@@ -26,10 +26,14 @@ import { calculateDistanceKm } from '../utils/geo';
 import { isDonationExpired } from '../utils/foodSafety';
 import { useDeviceLocation, DeviceLocation } from '../hooks/useDeviceLocation';
 
+const LazyRescueMap = lazy(() =>
+  import('./RescueMap').then((mod) => ({ default: mod.RescueMap }))
+);
+
 export const GOOGLE_MAPS_API_KEY =
   (typeof import.meta !== 'undefined' && import.meta.env?.VITE_GOOGLE_MAPS_API_KEY) ||
   (typeof process !== 'undefined' && process.env?.VITE_GOOGLE_MAPS_API_KEY) ||
-  'AIzaSyCRzQ8n6teSl3S8wTYYuFz-yy5ehJW6f3k';
+  '';
 
 interface GoogleRescueMapProps {
   donations?: Donation[];
@@ -136,6 +140,15 @@ export const GoogleRescueMap: React.FC<GoogleRescueMapProps> = ({
   // Active InfoWindow state
   const [hoveredDonation, setHoveredDonation] = useState<Donation | null>(null);
   const [selectedDonation, setSelectedDonation] = useState<Donation | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState<boolean>(
+    () => typeof window !== 'undefined' && Boolean((window as any).__GMP_QUOTA_EXCEEDED__)
+  );
+
+  useEffect(() => {
+    const handleQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', handleQuotaExceeded);
+  }, []);
 
   // Device GPS Hook
   const {
@@ -204,17 +217,44 @@ export const GoogleRescueMap: React.FC<GoogleRescueMapProps> = ({
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 
-  if (!GOOGLE_MAPS_API_KEY) {
+  if (!GOOGLE_MAPS_API_KEY || quotaExceeded) {
     return (
-      <div
-        style={{ height }}
-        className="w-full rounded-3xl border border-amber-200 bg-amber-50/70 p-6 flex flex-col items-center justify-center text-center space-y-3"
-      >
-        <AlertTriangle className="w-10 h-10 text-amber-600" />
-        <h3 className="font-bold text-amber-950 text-base">Google Maps Platform Key Required</h3>
-        <p className="text-xs text-amber-800 max-w-md leading-relaxed">
-          Please add your Google Maps API key via <code>VITE_GOOGLE_MAPS_API_KEY</code> in environment settings or click Enable in Google Maps Setup to use interactive maps and directions.
-        </p>
+      <div className="relative w-full rounded-3xl overflow-hidden border border-emerald-100 shadow-sm bg-stone-100">
+        <Suspense
+          fallback={
+            <div style={{ height }} className="w-full flex items-center justify-center text-stone-500 text-xs">
+              Loading interactive map...
+            </div>
+          }
+        >
+          <LazyRescueMap
+            donations={donations}
+            center={[activeCenter.lat, activeCenter.lng]}
+            zoom={activeZoom}
+            height={height}
+            selectedDonationId={selectedDonationId}
+            onSelectDonation={onSelectDonation}
+            onPickLocation={onPickLocation}
+            routeEndpoints={
+              routeEndpoints
+                ? {
+                    origin: [routeEndpoints.origin.lat, routeEndpoints.origin.lng],
+                    destination: [routeEndpoints.destination.lat, routeEndpoints.destination.lng],
+                    originLabel: routeEndpoints.originLabel,
+                    destLabel: routeEndpoints.destLabel,
+                  }
+                : undefined
+            }
+          />
+        </Suspense>
+        {!GOOGLE_MAPS_API_KEY && (
+          <div className="px-4 py-2 bg-amber-50 border-t border-amber-200 text-[11px] text-amber-900 flex items-center gap-2">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+            <span>
+              Interactive fallback map active. Set <code>VITE_GOOGLE_MAPS_API_KEY</code> in environment settings to enable Google Maps.
+            </span>
+          </div>
+        )}
       </div>
     );
   }

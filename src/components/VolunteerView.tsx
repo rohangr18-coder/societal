@@ -406,23 +406,24 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
   const handleConfirmCancel = async () => {
     if (!cancelModalDonation || !currentUser) return;
     setCancelling(true);
+    const targetDonationId = cancelModalDonation.id;
     const volunteerName =
       userProfile?.displayName || currentUser.email?.split('@')[0] || 'Volunteer Courier';
 
     try {
       const res = await cancelVolunteerCollection(
-        cancelModalDonation.id,
+        targetDonationId,
         currentUser.uid,
         volunteerName,
         cancelReason
       );
 
       if (res.success) {
+        setRecentlyAccepted((prev) => prev.filter((d) => d.id !== targetDonationId));
         setActionMessage({
           type: 'success',
           text: 'Collection assignment released. The request is now open for other volunteers.',
         });
-        setCancelModalDonation(null);
         setActiveTab('available');
       } else {
         setActionMessage({
@@ -431,9 +432,11 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
         });
       }
     } catch (err: any) {
-      setActionMessage({ type: 'error', text: `Cancellation error: ${err.message}` });
+      const detail = extractSafeErrorDetail(err);
+      setActionMessage({ type: 'error', text: `Could not release collection: ${detail}` });
     } finally {
       setCancelling(false);
+      setCancelModalDonation(null);
     }
   };
 
@@ -484,7 +487,8 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
         });
       }
     } catch (err: any) {
-      setActionMessage({ type: 'error', text: `Failed status update: ${err.message}` });
+      const detail = extractSafeErrorDetail(err);
+      setActionMessage({ type: 'error', text: `Failed status update: ${detail}` });
     } finally {
       setStatusUpdating(false);
     }

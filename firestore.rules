@@ -131,6 +131,8 @@ service cloud.firestore {
         (oldStatus == 'picked_up' && (newStatus == 'in_transit' || newStatus == 'delivered')) ||
         (oldStatus == 'in_transit' && newStatus == 'delivered') ||
         (oldStatus == 'delivered' && newStatus == 'completed') ||
+        // Volunteer pre-pickup release back to available/requested pool
+        ((oldStatus in ['accepted', 'scheduled']) && (newStatus in ['available', 'requested'])) ||
         // Cancellation / expiration transitions from pre-pickup states
         ((oldStatus in ['available', 'requested', 'accepted', 'scheduled']) && (newStatus in ['cancelled', 'expired'])) ||
         // Status remains unchanged

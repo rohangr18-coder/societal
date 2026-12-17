@@ -53,6 +53,11 @@ function runFirestoreRulesValidation() {
     if (oldStatus === 'in_transit' && newStatus === 'delivered') return true;
     if (oldStatus === 'delivered' && newStatus === 'completed') return true;
 
+    // Volunteer pre-pickup release back to available/requested pool
+    if (['accepted', 'scheduled'].includes(oldStatus) && ['available', 'requested'].includes(newStatus)) {
+      return true;
+    }
+
     // Cancellation / expiration transitions from early states
     if (['available', 'requested', 'accepted', 'scheduled'].includes(oldStatus) &&
         ['cancelled', 'expired'].includes(newStatus)) {
@@ -67,6 +72,8 @@ function runFirestoreRulesValidation() {
   assert(isValidStatusTransition('available', 'accepted'), 'Available -> Accepted allowed for instant confirmation');
   assert(isValidStatusTransition('requested', 'accepted'), 'Requested -> Accepted allowed for donor handover');
   assert(isValidStatusTransition('accepted', 'scheduled'), 'Accepted -> Scheduled allowed for volunteer dispatch');
+  assert(isValidStatusTransition('accepted', 'available'), 'Accepted -> Available allowed for volunteer pre-pickup release');
+  assert(isValidStatusTransition('accepted', 'requested'), 'Accepted -> Requested allowed for volunteer release on NGO-claimed item');
   assert(isValidStatusTransition('accepted', 'picked_up'), 'Accepted -> Picked_Up allowed for direct courier pickup');
   assert(isValidStatusTransition('scheduled', 'picked_up'), 'Scheduled -> Picked_Up allowed for physical collection');
   assert(isValidStatusTransition('picked_up', 'in_transit'), 'Picked_Up -> In_Transit allowed for courier en route');

@@ -47,12 +47,23 @@ async function geocodeAddress(address: string, city: string): Promise<{ lat: num
   if (apiKey) {
     try {
       const res = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(query)}&key=${apiKey}`);
-      const data = await res.json();
-      if (data.status === 'OK' && data.results?.[0]?.geometry?.location) {
-        return {
-          lat: Math.round(data.results[0].geometry.location.lat * 10000) / 10000,
-          lng: Math.round(data.results[0].geometry.location.lng * 10000) / 10000,
-        };
+      if (res.status === 429) {
+        (window as any).__GMP_QUOTA_EXCEEDED__ = true;
+        window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+      } else {
+        const data = await res.json();
+        if (
+          data?.status === 'OVER_QUERY_LIMIT' ||
+          data?.error?.status === 'RESOURCE_EXHAUSTED'
+        ) {
+          (window as any).__GMP_QUOTA_EXCEEDED__ = true;
+          window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+        } else if (data?.status === 'OK' && data.results?.[0]?.geometry?.location) {
+          return {
+            lat: Math.round(data.results[0].geometry.location.lat * 10000) / 10000,
+            lng: Math.round(data.results[0].geometry.location.lng * 10000) / 10000,
+          };
+        }
       }
     } catch {
       // Fall through to dictionary
