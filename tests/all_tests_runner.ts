@@ -26,7 +26,6 @@ async function main() {
     './firestore_security_rules_validation.ts',
     './scheduled_expiration_job_validation.ts',
     './firestore_undefined_sanitizer_validation.ts',
-    './volunteer_qr_scanner_pickup_validation.ts',
     './volunteer_acceptance_workflow_validation.ts',
     './complete_audit_and_auth_validation.ts',
     './otp_verification_validation.ts',

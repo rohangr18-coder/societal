@@ -2,6 +2,7 @@ import express, { Request, Response, NextFunction, Router } from 'express';
 import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import { getAuth } from 'firebase-admin/auth';
+import { FieldValue } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import {
   getAdminApp,
@@ -44,14 +45,9 @@ const sendJson = (res: Response, status: number, data: any) => {
   res.status(status).json(data);
 };
 
-// Cryptographically secure token and PIN generation using crypto
-export function generateSecureToken(prefix: string): string {
-  const randomHex = crypto.randomBytes(4).toString('hex').toUpperCase();
-  return `${prefix}-${randomHex}`;
-}
-
-export function generateSecurePin(): string {
-  // Cryptographically random 6-digit PIN in [100000, 999999]
+// Cryptographically secure 6-digit OTP generation using crypto.randomInt
+export function generateSecureOtp(): string {
+  // Cryptographically random 6-digit OTP in [100000, 999999]
   return crypto.randomInt(100000, 1000000).toString();
 }
 
@@ -647,10 +643,10 @@ apiRouter.post('/notifications/test-push', requireAuth, notificationsLimiter, as
 });
 
 // ----------------------------------------------------
-// Cryptographic Verification Retrieval, OTP & Handover Endpoints
+// Firebase OTP Verification, Recipient Confirmation & Admin Dispute Endpoints
 // ----------------------------------------------------
 
-const OTP_EXPIRY_SECONDS = 10 * 60; // 10 minutes
+const OTP_EXPIRY_SECONDS = 15 * 60; // 15 minutes
 const OTP_MAX_ISSUES_PER_HOUR = 5;
 const OTP_RATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 const VERIFY_LOCK_ATTEMPTS = 5;
@@ -692,42 +688,56 @@ function timingSafeMatchesOtp(
   }
 }
 
+function toIsoSafe(val: any): string | undefined {
+  if (!val) return undefined;
+  if (typeof val === 'string') return val;
+  if (typeof val?.toDate === 'function') return val.toDate().toISOString();
+  if (typeof val?.seconds === 'number') return new Date(val.seconds * 1000).toISOString();
+  if (typeof val?._seconds === 'number') return new Date(val._seconds * 1000).toISOString();
+  return undefined;
+}
+
 function createInitialVerificationRecord(donationId: string, nowIso: string) {
   return {
     donationId,
-    pickupToken: generateSecureToken('PKUP'),
-    deliveryToken: generateSecureToken('DLVR'),
-    pickupPin: generateSecurePin(),
-    deliveryPin: generateSecurePin(),
     pickupUsed: false,
     deliveryUsed: false,
+    pickupOtpUsed: false,
+    deliveryOtpUsed: false,
     pickupAttempts: 0,
     deliveryAttempts: 0,
+    pickupOtpAttempts: 0,
+    deliveryOtpAttempts: 0,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
 }
 
-function buildSanitizedTokenPayload(
+function buildSanitizedVerificationStatusPayload(
   donationId: string,
-  verData: Record<string, any>,
-  isDonorOrAdmin: boolean
+  donation: Record<string, any>,
+  verData?: Record<string, any> | null
 ) {
-  if (isDonorOrAdmin) {
-    return {
-      donationId,
-      mode: 'pickup',
-      pickupToken: verData.pickupToken,
-      pickupPin: verData.pickupPin,
-      pickupUsed: Boolean(verData.pickupUsed),
-    };
-  }
+  const v = verData || {};
   return {
+    success: true,
     donationId,
-    mode: 'delivery',
-    deliveryToken: verData.deliveryToken,
-    deliveryPin: verData.deliveryPin,
-    deliveryUsed: Boolean(verData.deliveryUsed),
+    status: donation?.status || 'available',
+    deliveryStatus: donation?.deliveryStatus || v.deliveryStatus || 'pending_assignment',
+    verificationMethod: donation?.verificationMethod || v.verificationMethod || null,
+    deliveryOtpExpiresAt: donation?.deliveryOtpExpiresAt || v.deliveryOtpExpiresAt || null,
+    deliveryOtpUsed: Boolean(donation?.deliveryOtpUsed || v.deliveryOtpUsed || v.deliveryUsed),
+    deliveryOtpVerifiedAt: toIsoSafe(donation?.deliveryOtpVerifiedAt || v.deliveryOtpVerifiedAt) || null,
+    deliveryOtpAttempts: Number(donation?.deliveryOtpAttempts ?? v.deliveryOtpAttempts ?? v.deliveryAttempts ?? 0),
+    pickupOtpExpiresAt: donation?.pickupOtpExpiresAt || v.pickupOtpExpiresAt || null,
+    pickupOtpUsed: Boolean(donation?.pickupOtpUsed || v.pickupOtpUsed || v.pickupUsed),
+    pickupOtpVerifiedAt: toIsoSafe(donation?.pickupOtpVerifiedAt || v.pickupOtpVerifiedAt) || null,
+    pickupOtpAttempts: Number(donation?.pickupOtpAttempts ?? v.pickupOtpAttempts ?? v.pickupAttempts ?? 0),
+    recipientConfirmedAt: toIsoSafe(donation?.recipientConfirmedAt || v.recipientConfirmedAt) || null,
+    recipientConfirmedBy: donation?.recipientConfirmedBy || v.recipientConfirmedBy || null,
+    deliveryCompletedAt: toIsoSafe(donation?.deliveryCompletedAt || v.deliveryCompletedAt) || null,
+    disputeStatus: donation?.disputeStatus || 'none',
+    disputeNotes: donation?.disputeNotes || null,
   };
 }
 
@@ -742,6 +752,19 @@ function buildOtpIssueUpdate(
   const nowIso = new Date(nowMs).toISOString();
   const countKey = `${mode}OtpIssueCount`;
   const windowKey = `${mode}OtpWindowStart`;
+  const attemptsKey = mode === 'pickup' ? 'pickupAttempts' : 'deliveryAttempts';
+  const lastAttemptKey = mode === 'pickup' ? 'lastPickupAttemptAt' : 'lastDeliveryAttemptAt';
+
+  // If currently locked out from repeated failed verification attempts, block regeneration until cooldown passes
+  const attempts = Number(verData?.[attemptsKey] || 0);
+  const lastAttempt = verData?.[lastAttemptKey] ? new Date(verData[lastAttemptKey]).getTime() : 0;
+  if (attempts >= VERIFY_LOCK_ATTEMPTS && lastAttempt > nowMs - VERIFY_LOCK_WINDOW_MS) {
+    return {
+      ok: false,
+      status: 429,
+      message: 'Verification is temporarily locked due to too many failed attempts. Please wait 15 minutes.',
+    };
+  }
 
   const prevCount = Number(verData?.[countKey] || 0);
   const prevWindowMs = verData?.[windowKey] ? new Date(verData[windowKey]).getTime() : 0;
@@ -758,7 +781,7 @@ function buildOtpIssueUpdate(
   const nextCount = withinWindow ? prevCount + 1 : 1;
   const nextWindowStart = withinWindow ? verData[windowKey] : nowIso;
 
-  const otp = generateSecurePin();
+  const otp = generateSecureOtp();
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = computeOtpHash(salt, donationId, otp);
   const expiresAt = new Date(nowMs + OTP_EXPIRY_SECONDS * 1000).toISOString();
@@ -774,6 +797,8 @@ function buildOtpIssueUpdate(
       [`${mode}OtpExpiresAt`]: expiresAt,
       [`${mode}OtpUsed`]: false,
       [`${mode}OtpIssuedAt`]: nowIso,
+      [`${mode}OtpAttempts`]: 0,
+      [attemptsKey]: 0,
       [countKey]: nextCount,
       [windowKey]: nextWindowStart,
       updatedAt: nowIso,
@@ -785,7 +810,7 @@ interface VerificationEvalResult {
   ok: boolean;
   status: number;
   message: string;
-  verifiedBy?: 'otp' | 'pin' | 'token';
+  verifiedBy?: 'otp';
   verPatch?: Record<string, any>;
   donPatch?: Record<string, any>;
 }
@@ -797,31 +822,54 @@ function evaluateHandoverVerification(params: {
   verData: Record<string, any>;
   trimmedInput: string;
   actorId: string;
+  actorRole?: string;
   actorName: string;
   nowMs: number;
+  serverTs?: any;
 }): VerificationEvalResult {
-  const { mode, donationId, donation, verData, trimmedInput, actorId, actorName, nowMs } = params;
-  const now = new Date(nowMs).toISOString();
+  const { mode, donationId, donation, verData, trimmedInput, actorId, actorRole, actorName, nowMs, serverTs } = params;
+  const nowIso = new Date(nowMs).toISOString();
+  const tsVal = serverTs ?? nowIso;
   const isPickup = mode === 'pickup';
+  const isAdminUser = actorRole === 'admin';
 
   const attemptsKey = isPickup ? 'pickupAttempts' : 'deliveryAttempts';
+  const otpAttemptsKey = `${mode}OtpAttempts`;
   const lastAttemptKey = isPickup ? 'lastPickupAttemptAt' : 'lastDeliveryAttemptAt';
   const usedKey = isPickup ? 'pickupUsed' : 'deliveryUsed';
-  const tokenKey = isPickup ? 'pickupToken' : 'deliveryToken';
-  const pinKey = isPickup ? 'pickupPin' : 'deliveryPin';
   const otpHashKey = `${mode}OtpHash`;
   const otpSaltKey = `${mode}OtpSalt`;
   const otpUsedKey = `${mode}OtpUsed`;
   const otpExpiresKey = `${mode}OtpExpiresAt`;
 
-  const attempts = Number(verData?.[attemptsKey] || 0);
+  // Assignment & Role Validation BEFORE OTP checks
+  if (isPickup) {
+    if (donation?.assignedVolunteerId && donation.assignedVolunteerId !== actorId && !isAdminUser) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: This pickup is assigned to a different volunteer.',
+      };
+    }
+  } else {
+    const isAssignedVolunteer = Boolean(donation?.assignedVolunteerId && donation.assignedVolunteerId === actorId);
+    if (!isAssignedVolunteer && !isAdminUser) {
+      return {
+        ok: false,
+        status: 403,
+        message: 'Forbidden: Only the assigned volunteer courier can verify this delivery.',
+      };
+    }
+  }
+
+  const attempts = Number(verData?.[attemptsKey] ?? verData?.[otpAttemptsKey] ?? 0);
   const lastAttempt = verData?.[lastAttemptKey] ? new Date(verData[lastAttemptKey]).getTime() : 0;
   const lockCutoff = nowMs - VERIFY_LOCK_WINDOW_MS;
 
   if (attempts >= VERIFY_LOCK_ATTEMPTS && lastAttempt > lockCutoff) {
     return {
       ok: false,
-      status: 400,
+      status: 429,
       message: isPickup
         ? 'Too many failed pickup attempts. Handover locked for 15 minutes for security.'
         : 'Too many failed delivery attempts. Handover locked for 15 minutes for security.',
@@ -829,26 +877,56 @@ function evaluateHandoverVerification(params: {
   }
 
   const isSixDigit = /^\d{6}$/.test(trimmedInput);
-  const hasOtpRecord = Boolean(verData?.[otpHashKey] && verData?.[otpSaltKey]);
-  const otpHashMatches = isSixDigit && hasOtpRecord && timingSafeMatchesOtp(verData, mode, donationId, trimmedInput);
-
-  // If the caller replays an already-used OTP, always return the exact single-use error first
-  if (otpHashMatches && verData?.[otpUsedKey] === true) {
-    const newAttempts = lastAttempt > lockCutoff ? attempts + 1 : 1;
+  if (!isSixDigit) {
     return {
       ok: false,
       status: 400,
+      message: 'Invalid OTP format. Please enter a 6-digit numeric verification OTP.',
+    };
+  }
+
+  const hasOtpRecord = Boolean(verData?.[otpHashKey] && verData?.[otpSaltKey]);
+  if (!hasOtpRecord) {
+    return {
+      ok: false,
+      status: 400,
+      message: isPickup
+        ? 'No active pickup OTP found. Ask the donor to generate a 6-digit OTP.'
+        : 'No active delivery OTP found. Ask the donor or receiving NGO to generate a 6-digit OTP.',
+    };
+  }
+
+  const otpHashMatches = timingSafeMatchesOtp(verData, mode, donationId, trimmedInput);
+
+  // If caller replays an already-used OTP, return 409 Conflict with single-use error
+  if (otpHashMatches && (verData?.[otpUsedKey] === true || donation?.[otpUsedKey] === true)) {
+    const newAttempts = lastAttempt > lockCutoff ? attempts + 1 : 1;
+    return {
+      ok: false,
+      status: 409,
       message: 'This OTP was already used.',
       verPatch: {
         [attemptsKey]: newAttempts,
-        [lastAttemptKey]: now,
-        updatedAt: now,
+        [otpAttemptsKey]: newAttempts,
+        [lastAttemptKey]: nowIso,
+        updatedAt: tsVal,
+      },
+      donPatch: {
+        [otpAttemptsKey]: newAttempts,
+        updatedAt: tsVal,
       },
     };
   }
 
-  // Food safety & status checks
+  // Prevent duplicate verification when already verified via OTP
   if (isPickup) {
+    if (verData?.pickupUsed === true || donation?.pickupOtpUsed === true) {
+      return {
+        ok: false,
+        status: 409,
+        message: 'Pickup has already been verified and cannot be replayed.',
+      };
+    }
     if (donation?.status === 'expired' || isDonationExpired(donation as any).isExpired) {
       return {
         ok: false,
@@ -863,22 +941,23 @@ function evaluateHandoverVerification(params: {
         message: `Invalid status transition: donation status is "${donation?.status}". Must be accepted or scheduled to verify pickup.`,
       };
     }
-    if (donation?.assignedVolunteerId && donation.assignedVolunteerId !== actorId) {
-      return {
-        ok: false,
-        status: 400,
-        message: 'This pickup is assigned to a different volunteer.',
-      };
-    }
   } else {
-    if (donation?.status === 'expired') {
+    if (verData?.deliveryOtpUsed === true || donation?.deliveryOtpUsed === true || Boolean(donation?.deliveryOtpVerifiedAt)) {
+      return {
+        ok: false,
+        status: 409,
+        message: 'Delivery OTP verification has already been completed and cannot be duplicated.',
+      };
+    }
+    if (donation?.status === 'expired' || donation?.status === 'cancelled') {
       return {
         ok: false,
         status: 400,
-        message: 'Food Safety Guard: This donation has expired and cannot be delivered.',
+        message: `Cannot verify delivery when donation status is "${donation?.status}".`,
       };
     }
-    if (!['picked_up', 'in_transit'].includes(donation?.status)) {
+    const hasPendingOtpAfterRecipient = donation?.status === 'delivered' && Boolean(donation?.recipientConfirmedAt) && !donation?.deliveryOtpVerifiedAt;
+    if (!['picked_up', 'in_transit'].includes(donation?.status) && !hasPendingOtpAfterRecipient) {
       return {
         ok: false,
         status: 400,
@@ -887,236 +966,222 @@ function evaluateHandoverVerification(params: {
     }
   }
 
-  if (verData?.[usedKey]) {
-    return {
-      ok: false,
-      status: 400,
-      message: isPickup
-        ? 'Pickup token has already been confirmed and cannot be replayed.'
-        : 'Delivery token has already been confirmed and cannot be replayed.',
-    };
-  }
-
-  // 1. Check 6-digit OTP first when present
-  let verifiedBy: 'otp' | 'pin' | 'token' | null = null;
-  if (otpHashMatches) {
-    const expiresAtMs = verData?.[otpExpiresKey] ? new Date(verData[otpExpiresKey]).getTime() : 0;
-    if (!expiresAtMs || nowMs > expiresAtMs) {
-      const newAttempts = lastAttempt > lockCutoff ? attempts + 1 : 1;
-      return {
-        ok: false,
-        status: 400,
-        message: isPickup
-          ? 'OTP has expired. Ask the donor to generate a new one.'
-          : 'OTP has expired. Ask the shelter/NGO to generate a new one.',
-        verPatch: {
-          [attemptsKey]: newAttempts,
-          [lastAttemptKey]: now,
-          updatedAt: now,
-        },
-      };
-    }
-    verifiedBy = 'otp';
-  }
-
-  // 2. Fallback to legacy static PIN and QR token
-  if (!verifiedBy) {
-    const matchesToken = verData?.[tokenKey]?.toUpperCase() === trimmedInput;
-    const matchesPin = verData?.[pinKey] === trimmedInput;
-    if (matchesToken) {
-      verifiedBy = 'token';
-    } else if (matchesPin) {
-      verifiedBy = 'pin';
-    }
-  }
-
-  if (!verifiedBy) {
+  if (!otpHashMatches) {
     const newAttempts = lastAttempt > lockCutoff ? attempts + 1 : 1;
     const remaining = Math.max(0, VERIFY_LOCK_ATTEMPTS - newAttempts);
-    const errorMsg =
-      isSixDigit && hasOtpRecord
-        ? `Invalid OTP (${remaining} attempts remaining).`
-        : isPickup
-        ? `Invalid verification code or PIN (${remaining} attempts remaining).`
-        : `Invalid delivery token or PIN (${remaining} attempts remaining).`;
-
     return {
       ok: false,
       status: 400,
-      message: errorMsg,
+      message: `Invalid OTP (${remaining} attempts remaining).`,
       verPatch: {
         [attemptsKey]: newAttempts,
-        [lastAttemptKey]: now,
-        updatedAt: now,
+        [otpAttemptsKey]: newAttempts,
+        [lastAttemptKey]: nowIso,
+        updatedAt: tsVal,
+      },
+      donPatch: {
+        [otpAttemptsKey]: newAttempts,
+        updatedAt: tsVal,
       },
     };
   }
 
-  // Valid handover confirmed
+  // OTP hash matched — verify 15-minute expiration
+  const expiresAtMs = verData?.[otpExpiresKey] ? new Date(verData[otpExpiresKey]).getTime() : 0;
+  if (!expiresAtMs || nowMs > expiresAtMs) {
+    const newAttempts = lastAttempt > lockCutoff ? attempts + 1 : 1;
+    return {
+      ok: false,
+      status: 400,
+      message: isPickup
+        ? 'OTP has expired. Ask the donor to generate a new one.'
+        : 'OTP has expired. Ask the donor or receiving NGO to generate a new one.',
+      verPatch: {
+        [attemptsKey]: newAttempts,
+        [otpAttemptsKey]: newAttempts,
+        [lastAttemptKey]: nowIso,
+        updatedAt: tsVal,
+      },
+      donPatch: {
+        [otpAttemptsKey]: newAttempts,
+        updatedAt: tsVal,
+      },
+    };
+  }
+
+  // Valid 6-digit OTP confirmed!
   const timeline = Array.isArray(donation?.timeline) ? [...donation.timeline] : [];
   if (isPickup) {
     timeline.push({
       status: 'picked_up',
-      timestamp: now,
+      timestamp: nowIso,
       actorName,
       actorId,
-      note:
-        verifiedBy === 'otp'
-          ? 'Physical pickup verified via server-authenticated one-time password (OTP).'
-          : 'Physical pickup verified via secure server-authenticated QR handover.',
+      note: 'Pickup verified via server-authenticated 6-digit OTP.',
     });
-
-    const verPatch: Record<string, any> = {
-      pickupUsed: true,
-      pickupAttempts: 0,
-      pickedUpAt: now,
-      pickedUpBy: actorId,
-      pickedUpByName: actorName,
-      updatedAt: now,
-    };
-    if (hasOtpRecord) {
-      verPatch.pickupOtpUsed = true;
-    }
 
     return {
       ok: true,
       status: 200,
-      verifiedBy,
-      message: 'Pickup handover successfully verified! Donation marked as in transit.',
-      verPatch,
+      verifiedBy: 'otp',
+      message: 'Pickup verified via 6-digit OTP! Donation marked as picked up.',
+      verPatch: {
+        [usedKey]: true,
+        pickupOtpUsed: true,
+        pickupAttempts: 0,
+        pickupOtpAttempts: 0,
+        pickupOtpVerifiedAt: tsVal,
+        pickedUpAt: nowIso,
+        pickedUpBy: actorId,
+        pickedUpByName: actorName,
+        deliveryStatus: 'pickup_completed',
+        updatedAt: tsVal,
+      },
       donPatch: {
         status: 'picked_up',
-        assignedVolunteerId: actorId,
-        assignedVolunteerName: actorName,
-        pickedUpAt: now,
-        updatedAt: now,
+        deliveryStatus: 'pickup_completed',
+        pickupOtpUsed: true,
+        pickupOtpAttempts: 0,
+        pickupOtpVerifiedAt: tsVal,
+        assignedVolunteerId: donation?.assignedVolunteerId || actorId,
+        assignedVolunteerName: donation?.assignedVolunteerName || actorName,
+        pickedUpAt: nowIso,
+        updatedAt: tsVal,
         timeline,
       },
     };
   }
 
+  // Delivery OTP Verified
+  const alreadyRecipientConfirmed = Boolean(donation?.recipientConfirmedAt || verData?.recipientConfirmedAt);
+  const nextVerificationMethod = alreadyRecipientConfirmed ? 'otp_and_recipient' : 'otp';
+  const nextDeliveryStatus = alreadyRecipientConfirmed ? 'completed' : 'otp_verified';
+  const nextStatus = alreadyRecipientConfirmed ? 'completed' : 'delivered';
+
   timeline.push({
-    status: 'delivered',
-    timestamp: now,
+    status: nextStatus,
+    timestamp: nowIso,
     actorName,
     actorId,
-    note:
-      verifiedBy === 'otp'
-        ? 'Shelter delivery receipt confirmed via server-authenticated one-time password (OTP).'
-        : 'Shelter delivery receipt confirmed via verified server-authenticated token.',
+    note: alreadyRecipientConfirmed
+      ? 'Delivery OTP verified and combined with recipient confirmation. Mission completed.'
+      : 'Delivery verified via 6-digit OTP. Awaiting optional recipient confirmation.',
   });
+
+  const donPatch: Record<string, any> = {
+    status: nextStatus,
+    deliveryStatus: nextDeliveryStatus,
+    deliveryOtpUsed: true,
+    deliveryOtpAttempts: 0,
+    deliveryOtpVerifiedAt: tsVal,
+    verificationMethod: nextVerificationMethod,
+    deliveredAt: donation?.deliveredAt || tsVal,
+    deliveryCompletedAt: tsVal,
+    updatedAt: tsVal,
+    timeline,
+  };
+  if (alreadyRecipientConfirmed) {
+    donPatch.completedAt = tsVal;
+  }
 
   const verPatch: Record<string, any> = {
     deliveryUsed: true,
+    deliveryOtpUsed: true,
     deliveryAttempts: 0,
-    deliveredAt: now,
+    deliveryOtpAttempts: 0,
+    deliveryOtpVerifiedAt: tsVal,
+    verificationMethod: nextVerificationMethod,
+    deliveryStatus: nextDeliveryStatus,
+    deliveredAt: donation?.deliveredAt || tsVal,
+    deliveryCompletedAt: tsVal,
     deliveredBy: actorId,
     deliveredByName: actorName,
-    updatedAt: now,
+    updatedAt: tsVal,
   };
-  if (hasOtpRecord) {
-    verPatch.deliveryOtpUsed = true;
-  }
 
   return {
     ok: true,
     status: 200,
-    verifiedBy,
-    message: 'Delivery successfully verified! Donation marked as delivered and impact recorded.',
+    verifiedBy: 'otp',
+    message: alreadyRecipientConfirmed
+      ? 'Delivery OTP verified! Combined with recipient confirmation, delivery is now completed.'
+      : 'Delivery OTP verified! Donation marked delivered (pending recipient confirmation backup).',
     verPatch,
-    donPatch: {
-      status: 'delivered',
-      deliveredAt: now,
-      updatedAt: now,
-      timeline,
-    },
+    donPatch,
   };
 }
 
-// GET /api/verify/:donationId/token
-// Returns role-sanitized tokens (never returns OTP hashes or salts):
-// - Donor: can read pickupToken & pickupPin
-// - Assigned NGO: can read deliveryToken & deliveryPin
-// - Volunteer: returns 403 Forbidden!
-apiRouter.get('/verify/:donationId/token', requireAuth, async (req: Request, res: Response) => {
+// GET /api/verify/:donationId/status
+// Returns sanitized non-sensitive verification status (NEVER returns OTPs, hashes, or salts)
+apiRouter.get('/verify/:donationId/status', requireAuth, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as AuthenticatedUser;
     const { donationId } = req.params;
 
     if (!donationId) {
-      return sendJson(res, 400, { success: false, error: 'donationId is required' });
+      return sendJson(res, 400, { success: false, message: 'donationId is required.' });
     }
 
     if (useTestVerificationStore(req, donationId)) {
       const donation = testVerificationDonationsStore.get(donationId);
       if (!donation) {
-        return sendJson(res, 404, { success: false, error: 'Donation not found' });
+        return sendJson(res, 404, { success: false, message: 'Donation not found.' });
       }
-      const isDonor = donation?.donorId === user.uid;
-      const isAssignedNgo = donation?.assignedNgoId === user.uid;
-      const isAdminUser = user.role === 'admin';
-      if (!isDonor && !isAssignedNgo && !isAdminUser) {
-        return sendJson(res, 403, {
-          success: false,
-          error: 'Forbidden: Volunteers and unauthorized users cannot view handover verification tokens or PINs.',
-        });
+      const isParticipant =
+        donation.donorId === user.uid ||
+        donation.assignedNgoId === user.uid ||
+        donation.assignedVolunteerId === user.uid ||
+        user.role === 'admin';
+      if (!isParticipant) {
+        return sendJson(res, 403, { success: false, message: 'Forbidden: Not authorized for this delivery.' });
       }
-      let verData = testVerificationsStore.get(donationId);
-      if (!verData) {
-        verData = createInitialVerificationRecord(donationId, new Date().toISOString());
-        testVerificationsStore.set(donationId, verData);
-      }
-      return sendJson(res, 200, buildSanitizedTokenPayload(donationId, verData, isDonor || isAdminUser));
+      const verData = testVerificationsStore.get(donationId) || null;
+      return sendJson(res, 200, buildSanitizedVerificationStatusPayload(donationId, donation, verData));
     }
 
-    const donRef = adminDb().collection('donations').doc(donationId);
-    const donSnap = await donRef.get();
+    const firestore = adminDb();
+    const [donSnap, verSnap] = await Promise.all([
+      firestore.collection('donations').doc(donationId).get(),
+      firestore.collection('verifications').doc(donationId).get(),
+    ]);
 
     if (!donSnap.exists) {
-      return sendJson(res, 404, { success: false, error: 'Donation not found' });
+      return sendJson(res, 404, { success: false, message: 'Donation not found.' });
     }
 
-    const donation = donSnap.data();
-    const isDonor = donation?.donorId === user.uid;
-    const isAssignedNgo = donation?.assignedNgoId === user.uid;
-    const isAdminUser = user.role === 'admin';
+    const donation = donSnap.data() || {};
+    const isParticipant =
+      donation.donorId === user.uid ||
+      donation.assignedNgoId === user.uid ||
+      donation.assignedVolunteerId === user.uid ||
+      user.role === 'admin';
 
-    if (!isDonor && !isAssignedNgo && !isAdminUser) {
-      return sendJson(res, 403, {
-        success: false,
-        error: 'Forbidden: Volunteers and unauthorized users cannot view handover verification tokens or PINs.',
-      });
+    if (!isParticipant) {
+      return sendJson(res, 403, { success: false, message: 'Forbidden: Not authorized for this delivery.' });
     }
 
-    // Retrieve or atomically generate verification record server-side
-    const verRef = adminDb().collection('verifications').doc(donationId);
-    let verSnap = await verRef.get();
-
-    if (!verSnap.exists) {
-      const newVerRecord = createInitialVerificationRecord(donationId, new Date().toISOString());
-      await verRef.set(newVerRecord);
-      verSnap = await verRef.get();
-    }
-
-    const verData = verSnap.data() || {};
-    return sendJson(res, 200, buildSanitizedTokenPayload(donationId, verData, isDonor || isAdminUser));
+    return sendJson(
+      res,
+      200,
+      buildSanitizedVerificationStatusPayload(donationId, donation, verSnap.exists ? verSnap.data() : null)
+    );
   } catch (error: any) {
-    console.error('[Verify Token] Error:', error);
+    console.error('[Verify Status] Error:', error);
     if (isCredentialOrPermissionError(error)) {
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
-    sendJson(res, 500, { success: false, message: error.message || 'Internal Server Error', error: error.message || 'Internal Server Error' });
+    return sendJson(res, 500, { success: false, message: error.message || 'Failed to read verification status.' });
   }
 });
 
 // POST /api/verify/:donationId/otp
-// Generates a cryptographically random 6-digit single-use OTP (10-min TTL, 5/hour rate limit).
-// Stores ONLY a salted SHA-256 hash on verifications/{donationId}; plain OTP is returned only here.
+// Generates a cryptographically random 6-digit single-use OTP (15-min TTL, 5/hour rate limit).
+// Stores ONLY a salted SHA-256 hash on verifications/{donationId}; plain OTP is returned only here to authorized donor/NGO.
 apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as AuthenticatedUser;
     const { donationId } = req.params;
-    const mode = req.body?.mode;
+    const mode = req.body?.mode || 'delivery';
 
     if (!donationId || typeof donationId !== 'string') {
       return sendJson(res, 400, { success: false, message: 'donationId is required.' });
@@ -1132,7 +1197,7 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
         return { status: 404, message: 'Donation not found.' };
       }
       const isDonor = donation.donorId === user.uid;
-      const isAssignedNgo = donation.assignedNgoId === user.uid;
+      const isAssignedNgo = Boolean(donation.assignedNgoId && donation.assignedNgoId === user.uid);
       const isAdminUser = user.role === 'admin';
 
       if (mode === 'pickup') {
@@ -1149,10 +1214,26 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
           };
         }
       } else {
-        if (!isAssignedNgo && !isAdminUser) {
-          return { status: 403, message: 'Forbidden: Only the assigned NGO or an admin can generate a delivery OTP.' };
+        // Delivery OTP: ONLY authorized donor or receiving NGO (or admin). Strictly deny volunteers & strangers!
+        if (!isDonor && !isAssignedNgo && !isAdminUser) {
+          return {
+            status: 403,
+            message: 'Forbidden: Only the authorized donor, receiving NGO, or admin can view/generate the delivery OTP.',
+          };
         }
-        if (donation.status !== 'picked_up' && donation.status !== 'in_transit') {
+        if (donation.status === 'expired' || donation.status === 'cancelled' || donation.status === 'completed') {
+          return {
+            status: 400,
+            message: `Delivery OTP cannot be generated when donation status is "${donation.status}".`,
+          };
+        }
+        if (donation.deliveryOtpUsed === true || Boolean(donation.deliveryOtpVerifiedAt)) {
+          return {
+            status: 409,
+            message: 'Delivery OTP has already been verified for this delivery.',
+          };
+        }
+        if (donation.status !== 'picked_up' && donation.status !== 'in_transit' && donation.status !== 'delivered') {
           return {
             status: 400,
             message: `Delivery OTP can only be generated when the donation is picked_up or in_transit (current status: "${donation.status}").`,
@@ -1175,6 +1256,24 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
         return sendJson(res, issued.status, { success: false, message: issued.message });
       }
       testVerificationsStore.set(donationId, { ...existingVer, ...issued.patch });
+
+      const donSyncPatch: Record<string, any> =
+        mode === 'delivery'
+          ? {
+              deliveryOtpExpiresAt: issued.expiresAt,
+              deliveryOtpUsed: false,
+              deliveryOtpAttempts: 0,
+              deliveryStatus: donation.recipientConfirmedAt ? 'delivery_confirmed' : 'awaiting_delivery_verification',
+              updatedAt: new Date(nowMs).toISOString(),
+            }
+          : {
+              pickupOtpExpiresAt: issued.expiresAt,
+              pickupOtpUsed: false,
+              pickupOtpAttempts: 0,
+              updatedAt: new Date(nowMs).toISOString(),
+            };
+      testVerificationDonationsStore.set(donationId, { ...donation, ...donSyncPatch });
+
       return sendJson(res, 200, {
         success: true,
         otp: issued.otp,
@@ -1189,7 +1288,8 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
       const verRef = firestore.collection('verifications').doc(donationId);
       const [donSnap, verSnap] = await Promise.all([tx.get(donRef), tx.get(verRef)]);
 
-      const checkErr = validateCallerAndStatus(donSnap.exists ? donSnap.data() : undefined);
+      const donation = donSnap.exists ? donSnap.data() : undefined;
+      const checkErr = validateCallerAndStatus(donation);
       if (checkErr) {
         return { ok: false as const, status: checkErr.status, message: checkErr.message };
       }
@@ -1204,11 +1304,29 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
         return { ok: false as const, status: issued.status, message: issued.message };
       }
 
+      const serverTs = FieldValue.serverTimestamp();
       if (verSnap.exists) {
-        tx.update(verRef, issued.patch);
+        tx.update(verRef, { ...issued.patch, updatedAt: serverTs });
       } else {
-        tx.set(verRef, { ...baseVer, ...issued.patch });
+        tx.set(verRef, { ...baseVer, ...issued.patch, updatedAt: serverTs });
       }
+
+      const donSyncPatch: Record<string, any> =
+        mode === 'delivery'
+          ? {
+              deliveryOtpExpiresAt: issued.expiresAt,
+              deliveryOtpUsed: false,
+              deliveryOtpAttempts: 0,
+              deliveryStatus: donation?.recipientConfirmedAt ? 'delivery_confirmed' : 'awaiting_delivery_verification',
+              updatedAt: serverTs,
+            }
+          : {
+              pickupOtpExpiresAt: issued.expiresAt,
+              pickupOtpUsed: false,
+              pickupOtpAttempts: 0,
+              updatedAt: serverTs,
+            };
+      tx.update(donRef, donSyncPatch);
 
       return {
         ok: true as const,
@@ -1238,33 +1356,34 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
 });
 
 // POST /api/verify/pickup
-// Performs pickup verification inside a server-side Firestore transaction with OTP, single-use & rate-limiting
+// Performs pickup verification inside a server-side Firestore transaction using 6-digit OTP
 apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as AuthenticatedUser;
-    const { donationId, tokenOrPin, volunteerName } = req.body || {};
+    const { donationId, otp, tokenOrPin, volunteerName } = req.body || {};
+    const rawCode = otp ?? tokenOrPin;
 
     if (!donationId || typeof donationId !== 'string') {
       return sendJson(res, 400, { success: false, error: 'donationId is required', message: 'donationId is required' });
     }
-    if (!tokenOrPin || typeof tokenOrPin !== 'string') {
-      return sendJson(res, 400, { success: false, error: 'tokenOrPin is required', message: 'tokenOrPin is required' });
+    if (!rawCode || typeof rawCode !== 'string') {
+      return sendJson(res, 400, { success: false, error: 'otp is required', message: 'Please enter the 6-digit OTP.' });
     }
 
-    const trimmedInput = tokenOrPin.trim().toUpperCase();
+    const trimmedInput = rawCode.trim();
     const volunteerId = user.uid;
     const actorName = String(volunteerName || user.email?.split('@')[0] || 'Authorized Courier');
     const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
 
     if (useTestVerificationStore(req, donationId)) {
       const donation = testVerificationDonationsStore.get(donationId);
       if (!donation) {
-        return sendJson(res, 400, { success: false, message: 'Donation record not found' });
+        return sendJson(res, 404, { success: false, message: 'Donation record not found' });
       }
       const verData = testVerificationsStore.get(donationId);
       if (!verData) {
-        return sendJson(res, 400, { success: false, message: 'Verification record not found for this donation' });
+        return sendJson(res, 400, { success: false, message: 'No pickup OTP has been generated yet for this donation.' });
       }
       const evalRes = evaluateHandoverVerification({
         mode: 'pickup',
@@ -1273,25 +1392,26 @@ apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: R
         verData,
         trimmedInput,
         actorId: volunteerId,
+        actorRole: user.role,
         actorName,
         nowMs,
       });
       if (evalRes.verPatch) {
         testVerificationsStore.set(donationId, { ...verData, ...evalRes.verPatch });
       }
-      if (!evalRes.ok) {
-        return sendJson(res, evalRes.status, { success: false, message: evalRes.message });
-      }
       if (evalRes.donPatch) {
         testVerificationDonationsStore.set(donationId, { ...donation, ...evalRes.donPatch });
       }
+      if (!evalRes.ok) {
+        return sendJson(res, evalRes.status, { success: false, message: evalRes.message });
+      }
       testVerificationAuditLogsStore.push({
         id: `audit_${nowMs}`,
-        action: 'VERIFY_PICKUP',
+        action: 'VERIFY_PICKUP_OTP',
         performedBy: volunteerId,
         targetId: donationId,
-        details: `Pickup verified (${evalRes.verifiedBy}) by volunteer ${actorName} (${volunteerId}) for donation ${donationId}.`,
-        timestamp: now,
+        details: `Pickup verified via 6-digit OTP by volunteer ${actorName} (${volunteerId}) for donation ${donationId}.`,
+        timestamp: nowIso,
       });
       return sendJson(res, 200, { success: true, message: evalRes.message });
     }
@@ -1304,14 +1424,15 @@ apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: R
       const [donSnap, verSnap] = await Promise.all([tx.get(donRef), tx.get(verRef)]);
 
       if (!donSnap.exists) {
-        return { ok: false, status: 400, message: 'Donation record not found' };
+        return { ok: false, status: 404, message: 'Donation record not found' };
       }
       if (!verSnap.exists) {
-        return { ok: false, status: 400, message: 'Verification record not found for this donation' };
+        return { ok: false, status: 400, message: 'No pickup OTP has been generated yet for this donation.' };
       }
 
       const donation = donSnap.data() || {};
       const verData = verSnap.data() || {};
+      const serverTs = FieldValue.serverTimestamp();
 
       const evalRes = evaluateHandoverVerification({
         mode: 'pickup',
@@ -1320,29 +1441,30 @@ apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: R
         verData,
         trimmedInput,
         actorId: volunteerId,
+        actorRole: user.role,
         actorName,
         nowMs,
+        serverTs,
       });
 
       if (evalRes.verPatch) {
         tx.update(verRef, evalRes.verPatch);
       }
-      if (!evalRes.ok) {
-        return { ok: false, status: evalRes.status, message: evalRes.message };
-      }
       if (evalRes.donPatch) {
         tx.update(donRef, evalRes.donPatch);
       }
+      if (!evalRes.ok) {
+        return { ok: false, status: evalRes.status, message: evalRes.message };
+      }
 
-      // Write server-side audit log
       const auditRef = firestore.collection('auditLogs').doc();
       tx.set(auditRef, {
         id: auditRef.id,
-        action: 'VERIFY_PICKUP',
+        action: 'VERIFY_PICKUP_OTP',
         performedBy: volunteerId,
         targetId: donationId,
-        details: `Pickup verified by volunteer ${actorName} (${volunteerId}) for donation ${donationId}.`,
-        timestamp: now,
+        details: `Pickup verified via 6-digit OTP by volunteer ${actorName} (${volunteerId}) for donation ${donationId}.`,
+        timestamp: nowIso,
       });
 
       return {
@@ -1366,34 +1488,32 @@ apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: R
 });
 
 // POST /api/verify/delivery
-// Performs delivery verification inside a server-side Firestore transaction, writing impact & audit records
+// Performs delivery OTP verification by the assigned volunteer inside a server-side Firestore transaction
 apiRouter.post('/verify/delivery', requireAuth, verificationLimiter, async (req: Request, res: Response) => {
   try {
     const user = (req as any).user as AuthenticatedUser;
-    const { donationId, tokenOrPin, verifierName } = req.body || {};
+    const { donationId, otp, tokenOrPin, verifierName } = req.body || {};
+    const rawCode = otp ?? tokenOrPin;
 
     if (!donationId || typeof donationId !== 'string') {
       return sendJson(res, 400, { success: false, error: 'donationId is required', message: 'donationId is required' });
     }
-    if (!tokenOrPin || typeof tokenOrPin !== 'string') {
-      return sendJson(res, 400, { success: false, error: 'tokenOrPin is required', message: 'tokenOrPin is required' });
+    if (!rawCode || typeof rawCode !== 'string') {
+      return sendJson(res, 400, { success: false, error: 'otp is required', message: 'Please enter the 6-digit delivery OTP.' });
     }
 
-    const trimmedInput = tokenOrPin.trim().toUpperCase();
+    const trimmedInput = rawCode.trim();
     const verifierId = user.uid;
-    const actorName = String(verifierName || user.email?.split('@')[0] || 'Shelter Coordinator');
+    const actorName = String(verifierName || user.email?.split('@')[0] || 'Assigned Volunteer');
     const nowMs = Date.now();
-    const now = new Date(nowMs).toISOString();
+    const nowIso = new Date(nowMs).toISOString();
 
     if (useTestVerificationStore(req, donationId)) {
       const donation = testVerificationDonationsStore.get(donationId);
       if (!donation) {
-        return sendJson(res, 400, { success: false, message: 'Donation record not found' });
+        return sendJson(res, 404, { success: false, message: 'Donation record not found' });
       }
-      const verData = testVerificationsStore.get(donationId);
-      if (!verData) {
-        return sendJson(res, 400, { success: false, message: 'Verification record not found for this delivery' });
-      }
+      const verData = testVerificationsStore.get(donationId) || {};
       const evalRes = evaluateHandoverVerification({
         mode: 'delivery',
         donationId,
@@ -1401,62 +1521,83 @@ apiRouter.post('/verify/delivery', requireAuth, verificationLimiter, async (req:
         verData,
         trimmedInput,
         actorId: verifierId,
+        actorRole: user.role,
         actorName,
         nowMs,
       });
       if (evalRes.verPatch) {
         testVerificationsStore.set(donationId, { ...verData, ...evalRes.verPatch });
       }
-      if (!evalRes.ok) {
-        return sendJson(res, evalRes.status, { success: false, message: evalRes.message });
-      }
       if (evalRes.donPatch) {
         testVerificationDonationsStore.set(donationId, { ...donation, ...evalRes.donPatch });
       }
-      const quantity = Number(donation?.quantity) || 0;
-      const unit = String(donation?.unit || '').toLowerCase();
-      const servings = Number(donation?.servings) || 0;
-      const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
-      const estimatedMeals = servings || Math.round(quantityKg * 2.5);
-      const impactId = `impact_${nowMs}`;
-      testVerificationImpactRecordsStore.push({
-        id: impactId,
-        donationId,
-        foodName: donation?.foodName || 'Surplus Food',
-        quantityKg: Math.round(quantityKg * 10) / 10,
-        estimatedMeals,
-        donorId: donation?.donorId,
-        ngoId: donation?.assignedNgoId || verifierId,
-        volunteerId: donation?.assignedVolunteerId || verifierId,
-        deliveredAt: now,
-      });
+      if (!evalRes.ok) {
+        return sendJson(res, evalRes.status, { success: false, message: evalRes.message });
+      }
+
+      if (!testVerificationImpactRecordsStore.some((r) => r.donationId === donationId)) {
+        const quantity = Number(donation?.quantity) || 0;
+        const unit = String(donation?.unit || '').toLowerCase();
+        const servings = Number(donation?.servings) || 0;
+        const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
+        const estimatedMeals = servings || Math.round(quantityKg * 2.5);
+        testVerificationImpactRecordsStore.push({
+          id: donationId,
+          donationId,
+          foodName: donation?.foodName || 'Surplus Food',
+          quantityKg: Math.round(quantityKg * 10) / 10,
+          estimatedMeals,
+          donorId: donation?.donorId,
+          ngoId: donation?.assignedNgoId || verifierId,
+          volunteerId: donation?.assignedVolunteerId || verifierId,
+          verificationMethod: evalRes.donPatch?.verificationMethod || 'otp',
+          deliveredAt: nowIso,
+        });
+      }
+
       testVerificationAuditLogsStore.push({
         id: `audit_${nowMs}`,
-        action: 'VERIFY_DELIVERY',
+        action: 'VERIFY_DELIVERY_OTP',
         performedBy: verifierId,
         targetId: donationId,
-        details: `Delivery verified (${evalRes.verifiedBy}) by ${actorName} (${verifierId}) for donation ${donationId}. Impact record ${impactId} created.`,
-        timestamp: now,
+        details: `Delivery OTP verified by ${actorName} (${verifierId}) for donation ${donationId}. Method: ${evalRes.donPatch?.verificationMethod}.`,
+        timestamp: nowIso,
       });
-      return sendJson(res, 200, { success: true, message: evalRes.message });
+      return sendJson(res, 200, {
+        success: true,
+        message: evalRes.message,
+        deliveryStatus: evalRes.donPatch?.deliveryStatus,
+        verificationMethod: evalRes.donPatch?.verificationMethod,
+      });
     }
 
     const firestore = adminDb();
     const result = await firestore.runTransaction(async (tx) => {
       const donRef = firestore.collection('donations').doc(donationId);
       const verRef = firestore.collection('verifications').doc(donationId);
+      const impactRef = firestore.collection('impactRecords').doc(donationId);
 
-      const [donSnap, verSnap] = await Promise.all([tx.get(donRef), tx.get(verRef)]);
+      const [donSnap, verSnap, impactSnap] = await Promise.all([
+        tx.get(donRef),
+        tx.get(verRef),
+        tx.get(impactRef),
+      ]);
 
       if (!donSnap.exists) {
-        return { ok: false, status: 400, message: 'Donation record not found' };
-      }
-      if (!verSnap.exists) {
-        return { ok: false, status: 400, message: 'Verification record not found for this delivery' };
+        return { ok: false, status: 404, message: 'Donation record not found' };
       }
 
       const donation = donSnap.data() || {};
-      const verData = verSnap.data() || {};
+      const verData = verSnap.exists ? verSnap.data() || {} : {};
+      const serverTs = FieldValue.serverTimestamp();
+
+      let volSnap: any = null;
+      const volRef = donation?.assignedVolunteerId
+        ? firestore.collection('volunteerProfiles').doc(donation.assignedVolunteerId)
+        : null;
+      if (volRef) {
+        volSnap = await tx.get(volRef);
+      }
 
       const evalRes = evaluateHandoverVerification({
         mode: 'delivery',
@@ -1465,70 +1606,545 @@ apiRouter.post('/verify/delivery', requireAuth, verificationLimiter, async (req:
         verData,
         trimmedInput,
         actorId: verifierId,
+        actorRole: user.role,
         actorName,
         nowMs,
+        serverTs,
       });
 
       if (evalRes.verPatch) {
-        tx.update(verRef, evalRes.verPatch);
-      }
-      if (!evalRes.ok) {
-        return { ok: false, status: evalRes.status, message: evalRes.message };
+        if (verSnap.exists) {
+          tx.update(verRef, evalRes.verPatch);
+        } else {
+          tx.set(verRef, { ...createInitialVerificationRecord(donationId, nowIso), ...evalRes.verPatch });
+        }
       }
       if (evalRes.donPatch) {
         tx.update(donRef, evalRes.donPatch);
       }
+      if (!evalRes.ok) {
+        return { ok: false, status: evalRes.status, message: evalRes.message };
+      }
 
-      // Calculate quantityKg and servings for official server-side Impact Record
-      const quantity = Number(donation?.quantity) || 0;
-      const unit = String(donation?.unit || '').toLowerCase();
-      const servings = Number(donation?.servings) || 0;
+      if (!impactSnap.exists) {
+        const quantity = Number(donation?.quantity) || 0;
+        const unit = String(donation?.unit || '').toLowerCase();
+        const servings = Number(donation?.servings) || 0;
+        const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
+        const estimatedMeals = servings || Math.round(quantityKg * 2.5);
 
-      const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
-      const estimatedMeals = servings || Math.round(quantityKg * 2.5);
+        tx.set(impactRef, {
+          id: donationId,
+          donationId,
+          foodName: donation?.foodName || 'Surplus Food',
+          quantityKg: Math.round(quantityKg * 10) / 10,
+          estimatedMeals,
+          donorId: donation?.donorId,
+          ngoId: donation?.assignedNgoId || verifierId,
+          volunteerId: donation?.assignedVolunteerId || verifierId,
+          verificationMethod: evalRes.donPatch?.verificationMethod || 'otp',
+          deliveredAt: nowIso,
+        });
+      }
 
-      // Create server-side verified ImpactRecord
-      const impactRef = firestore.collection('impactRecords').doc();
-      tx.set(impactRef, {
-        id: impactRef.id,
-        donationId,
-        foodName: donation?.foodName || 'Surplus Food',
-        quantityKg: Math.round(quantityKg * 10) / 10,
-        estimatedMeals,
-        donorId: donation?.donorId,
-        ngoId: donation?.assignedNgoId || verifierId,
-        volunteerId: donation?.assignedVolunteerId || verifierId,
-        deliveredAt: now,
-      });
+      if (volRef && volSnap?.exists) {
+        const vData = volSnap.data() || {};
+        tx.update(volRef, {
+          totalPickups: donation?.deliveredAt ? Number(vData.totalPickups || 0) : Number(vData.totalPickups || 0) + 1,
+          activeAssignmentId: '',
+          isAvailable: true,
+          updatedAt: nowIso,
+        });
+      }
 
-      // Create server-side AuditLog
       const auditRef = firestore.collection('auditLogs').doc();
       tx.set(auditRef, {
         id: auditRef.id,
-        action: 'VERIFY_DELIVERY',
+        action: 'VERIFY_DELIVERY_OTP',
         performedBy: verifierId,
         targetId: donationId,
-        details: `Delivery verified by ${actorName} (${verifierId}) for donation ${donationId}. Impact record ${impactRef.id} created.`,
-        timestamp: now,
+        details: `Delivery OTP verified by ${actorName} (${verifierId}) for donation ${donationId}. Method: ${evalRes.donPatch?.verificationMethod}.`,
+        timestamp: nowIso,
       });
 
       return {
         ok: true,
         status: 200,
         message: evalRes.message,
+        deliveryStatus: evalRes.donPatch?.deliveryStatus,
+        verificationMethod: evalRes.donPatch?.verificationMethod,
       };
     });
 
     if (!result.ok) {
       return sendJson(res, result.status, { success: false, message: result.message });
     }
-    return sendJson(res, 200, { success: true, message: result.message });
+    return sendJson(res, 200, {
+      success: true,
+      message: result.message,
+      deliveryStatus: result.deliveryStatus,
+      verificationMethod: result.verificationMethod,
+    });
   } catch (error: any) {
     console.error('[Verify Delivery] Error:', error);
     if (isCredentialOrPermissionError(error)) {
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
     sendJson(res, 400, { success: false, message: error.message || 'Verification failure' });
+  }
+});
+
+// POST /api/verify/confirm-received
+// Free backup confirmation by authorized receiving NGO/recipient inside atomic transaction
+apiRouter.post('/verify/confirm-received', requireAuth, verificationLimiter, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as AuthenticatedUser;
+    const { donationId, recipientName } = req.body || {};
+
+    if (!donationId || typeof donationId !== 'string') {
+      return sendJson(res, 400, { success: false, message: 'donationId is required.' });
+    }
+
+    const recipientUid = user.uid;
+    const actorName = String(recipientName || user.email?.split('@')[0] || 'Authorized Recipient');
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const validateRecipient = (donation: Record<string, any> | undefined) => {
+      if (!donation) {
+        return { ok: false as const, status: 404, message: 'Donation record not found.' };
+      }
+      const isAssignedNgo = Boolean(donation.assignedNgoId && donation.assignedNgoId === recipientUid);
+      const isDonorBackup = Boolean(!donation.assignedNgoId && donation.donorId === recipientUid);
+      const isAdminUser = user.role === 'admin';
+
+      if (!isAssignedNgo && !isDonorBackup && !isAdminUser) {
+        return {
+          ok: false as const,
+          status: 403,
+          message: 'Forbidden: Only the authorized recipient organization can confirm delivery receipt.',
+        };
+      }
+      if (donation.recipientConfirmedAt) {
+        return {
+          ok: false as const,
+          status: 409,
+          message: 'Delivery receipt has already been confirmed by the recipient.',
+        };
+      }
+      if (!['picked_up', 'in_transit', 'delivered'].includes(donation.status)) {
+        return {
+          ok: false as const,
+          status: 400,
+          message: `Cannot confirm receipt while donation status is "${donation.status}".`,
+        };
+      }
+      return { ok: true as const };
+    };
+
+    const buildConfirmPatches = (donation: Record<string, any>, tsVal: any) => {
+      const otpVerified = Boolean(donation.deliveryOtpUsed || donation.deliveryOtpVerifiedAt);
+      const verificationMethod = otpVerified ? 'otp_and_recipient' : 'recipient_confirmation';
+      const deliveryStatus = otpVerified ? 'completed' : 'delivery_confirmed';
+      const nextStatus = otpVerified ? 'completed' : 'delivered';
+
+      const timeline = Array.isArray(donation.timeline) ? [...donation.timeline] : [];
+      timeline.push({
+        status: nextStatus,
+        timestamp: nowIso,
+        actorName,
+        actorId: recipientUid,
+        note: otpVerified
+          ? 'Recipient confirmed delivery receipt alongside OTP verification. Delivery completed.'
+          : 'Recipient confirmed delivery receipt (Confirm Received backup).',
+      });
+
+      const donPatch: Record<string, any> = {
+        status: nextStatus,
+        deliveryStatus,
+        verificationMethod,
+        recipientConfirmedAt: tsVal,
+        recipientConfirmedBy: recipientUid,
+        deliveredAt: donation.deliveredAt || tsVal,
+        deliveryCompletedAt: tsVal,
+        updatedAt: tsVal,
+        timeline,
+      };
+      if (otpVerified) {
+        donPatch.completedAt = tsVal;
+      }
+
+      const verPatch: Record<string, any> = {
+        deliveryUsed: true,
+        recipientConfirmedAt: tsVal,
+        recipientConfirmedBy: recipientUid,
+        verificationMethod,
+        deliveryStatus,
+        deliveryCompletedAt: tsVal,
+        updatedAt: tsVal,
+      };
+
+      return { donPatch, verPatch, verificationMethod, deliveryStatus };
+    };
+
+    if (useTestVerificationStore(req, donationId)) {
+      const donation = testVerificationDonationsStore.get(donationId);
+      const check = validateRecipient(donation);
+      if (!check.ok) {
+        return sendJson(res, check.status, { success: false, message: check.message });
+      }
+      const { donPatch, verPatch, verificationMethod, deliveryStatus } = buildConfirmPatches(donation, nowIso);
+      const existingVer =
+        testVerificationsStore.get(donationId) || createInitialVerificationRecord(donationId, nowIso);
+      testVerificationsStore.set(donationId, { ...existingVer, ...verPatch });
+      testVerificationDonationsStore.set(donationId, { ...donation, ...donPatch });
+
+      if (!testVerificationImpactRecordsStore.some((r) => r.donationId === donationId)) {
+        const quantity = Number(donation?.quantity) || 0;
+        const unit = String(donation?.unit || '').toLowerCase();
+        const servings = Number(donation?.servings) || 0;
+        const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
+        const estimatedMeals = servings || Math.round(quantityKg * 2.5);
+        testVerificationImpactRecordsStore.push({
+          id: donationId,
+          donationId,
+          foodName: donation?.foodName || 'Surplus Food',
+          quantityKg: Math.round(quantityKg * 10) / 10,
+          estimatedMeals,
+          donorId: donation?.donorId,
+          ngoId: donation?.assignedNgoId || recipientUid,
+          volunteerId: donation?.assignedVolunteerId || '',
+          verificationMethod,
+          deliveredAt: nowIso,
+        });
+      }
+
+      testVerificationAuditLogsStore.push({
+        id: `audit_${nowMs}`,
+        action: 'RECIPIENT_CONFIRM_RECEIVED',
+        performedBy: recipientUid,
+        targetId: donationId,
+        details: `Recipient ${actorName} (${recipientUid}) confirmed receipt for donation ${donationId}. Method: ${verificationMethod}.`,
+        timestamp: nowIso,
+      });
+
+      return sendJson(res, 200, {
+        success: true,
+        message:
+          deliveryStatus === 'completed'
+            ? 'Receipt confirmed! Combined with OTP verification, this rescue is now Completed.'
+            : 'Delivery receipt confirmed and saved with server timestamp.',
+        deliveryStatus,
+        verificationMethod,
+      });
+    }
+
+    const firestore = adminDb();
+    const txResult = await firestore.runTransaction(async (tx) => {
+      const donRef = firestore.collection('donations').doc(donationId);
+      const verRef = firestore.collection('verifications').doc(donationId);
+      const impactRef = firestore.collection('impactRecords').doc(donationId);
+
+      const [donSnap, verSnap, impactSnap] = await Promise.all([
+        tx.get(donRef),
+        tx.get(verRef),
+        tx.get(impactRef),
+      ]);
+
+      const donation = donSnap.exists ? donSnap.data() || {} : undefined;
+      const check = validateRecipient(donation);
+      if (!check.ok) {
+        return check;
+      }
+
+      let volSnap: any = null;
+      const volRef = donation?.assignedVolunteerId
+        ? firestore.collection('volunteerProfiles').doc(donation.assignedVolunteerId)
+        : null;
+      if (volRef) {
+        volSnap = await tx.get(volRef);
+      }
+
+      const serverTs = FieldValue.serverTimestamp();
+      const { donPatch, verPatch, verificationMethod, deliveryStatus } = buildConfirmPatches(donation!, serverTs);
+
+      tx.update(donRef, donPatch);
+      if (verSnap.exists) {
+        tx.update(verRef, verPatch);
+      } else {
+        tx.set(verRef, { ...createInitialVerificationRecord(donationId, nowIso), ...verPatch });
+      }
+
+      if (!impactSnap.exists) {
+        const quantity = Number(donation?.quantity) || 0;
+        const unit = String(donation?.unit || '').toLowerCase();
+        const servings = Number(donation?.servings) || 0;
+        const quantityKg = unit === 'kg' ? quantity : servings ? servings * 0.4 : quantity * 0.5;
+        const estimatedMeals = servings || Math.round(quantityKg * 2.5);
+
+        tx.set(impactRef, {
+          id: donationId,
+          donationId,
+          foodName: donation?.foodName || 'Surplus Food',
+          quantityKg: Math.round(quantityKg * 10) / 10,
+          estimatedMeals,
+          donorId: donation?.donorId,
+          ngoId: donation?.assignedNgoId || recipientUid,
+          volunteerId: donation?.assignedVolunteerId || '',
+          verificationMethod,
+          deliveredAt: nowIso,
+        });
+      }
+
+      if (volRef && volSnap?.exists) {
+        const vData = volSnap.data() || {};
+        tx.update(volRef, {
+          totalPickups: donation?.deliveredAt ? Number(vData.totalPickups || 0) : Number(vData.totalPickups || 0) + 1,
+          activeAssignmentId: '',
+          isAvailable: true,
+          updatedAt: nowIso,
+        });
+      }
+
+      const auditRef = firestore.collection('auditLogs').doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        action: 'RECIPIENT_CONFIRM_RECEIVED',
+        performedBy: recipientUid,
+        targetId: donationId,
+        details: `Recipient ${actorName} (${recipientUid}) confirmed receipt for donation ${donationId}. Method: ${verificationMethod}.`,
+        timestamp: nowIso,
+      });
+
+      return {
+        ok: true as const,
+        status: 200,
+        message:
+          deliveryStatus === 'completed'
+            ? 'Receipt confirmed! Combined with OTP verification, this rescue is now Completed.'
+            : 'Delivery receipt confirmed and saved with server timestamp.',
+        deliveryStatus,
+        verificationMethod,
+      };
+    });
+
+    if (!txResult.ok) {
+      return sendJson(res, txResult.status, { success: false, message: txResult.message });
+    }
+
+    return sendJson(res, 200, {
+      success: true,
+      message: txResult.message,
+      deliveryStatus: txResult.deliveryStatus,
+      verificationMethod: txResult.verificationMethod,
+    });
+  } catch (error: any) {
+    console.error('[Confirm Received] Error:', error);
+    if (isCredentialOrPermissionError(error)) {
+      return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
+    }
+    return sendJson(res, 500, { success: false, message: error.message || 'Failed to confirm receipt.' });
+  }
+});
+
+// POST /api/verify/flag-dispute
+// Allows donor, assigned NGO, assigned volunteer, or admin to flag a delivery dispute for admin review
+apiRouter.post('/verify/flag-dispute', requireAuth, verificationLimiter, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as AuthenticatedUser;
+    const { donationId, reason } = req.body || {};
+    if (!donationId || typeof donationId !== 'string') {
+      return sendJson(res, 400, { success: false, message: 'donationId is required.' });
+    }
+    const cleanReason = String(reason || 'Delivery verification issue flagged for admin review.').slice(0, 500);
+    const nowIso = new Date().toISOString();
+
+    if (useTestVerificationStore(req, donationId)) {
+      const donation = testVerificationDonationsStore.get(donationId);
+      if (!donation) return sendJson(res, 404, { success: false, message: 'Donation not found.' });
+      const isParticipant =
+        donation.donorId === user.uid ||
+        donation.assignedNgoId === user.uid ||
+        donation.assignedVolunteerId === user.uid ||
+        user.role === 'admin';
+      if (!isParticipant) return sendJson(res, 403, { success: false, message: 'Forbidden.' });
+
+      testVerificationDonationsStore.set(donationId, {
+        ...donation,
+        disputeStatus: 'disputed',
+        disputeNotes: cleanReason,
+        disputeFlaggedBy: user.uid,
+        disputeFlaggedAt: nowIso,
+        updatedAt: nowIso,
+      });
+      testVerificationAuditLogsStore.push({
+        id: `audit_${Date.now()}`,
+        action: 'DELIVERY_DISPUTE_FLAGGED',
+        performedBy: user.uid,
+        targetId: donationId,
+        details: cleanReason,
+        timestamp: nowIso,
+      });
+      return sendJson(res, 200, { success: true, message: 'Dispute flagged for administrator review.' });
+    }
+
+    const firestore = adminDb();
+    const result = await firestore.runTransaction(async (tx) => {
+      const donRef = firestore.collection('donations').doc(donationId);
+      const donSnap = await tx.get(donRef);
+      if (!donSnap.exists) return { ok: false, status: 404, message: 'Donation not found.' };
+      const donation = donSnap.data() || {};
+      const isParticipant =
+        donation.donorId === user.uid ||
+        donation.assignedNgoId === user.uid ||
+        donation.assignedVolunteerId === user.uid ||
+        user.role === 'admin';
+      if (!isParticipant) return { ok: false, status: 403, message: 'Forbidden.' };
+
+      const ts = FieldValue.serverTimestamp();
+      tx.update(donRef, {
+        disputeStatus: 'disputed',
+        disputeNotes: cleanReason,
+        disputeFlaggedBy: user.uid,
+        disputeFlaggedAt: ts,
+        updatedAt: ts,
+      });
+
+      const auditRef = firestore.collection('auditLogs').doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        action: 'DELIVERY_DISPUTE_FLAGGED',
+        performedBy: user.uid,
+        targetId: donationId,
+        details: cleanReason,
+        timestamp: nowIso,
+      });
+      return { ok: true, status: 200, message: 'Dispute flagged for administrator review.' };
+    });
+
+    if (!result.ok) return sendJson(res, result.status, { success: false, message: result.message });
+    return sendJson(res, 200, { success: true, message: result.message });
+  } catch (error: any) {
+    if (isCredentialOrPermissionError(error)) {
+      return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
+    }
+    return sendJson(res, 500, { success: false, message: error.message || 'Failed to flag dispute.' });
+  }
+});
+
+// POST /api/admin/dispute-review
+// Admin-only endpoint to review and resolve disputed deliveries
+apiRouter.post('/admin/dispute-review', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as AuthenticatedUser;
+    if (user.role !== 'admin') {
+      return sendJson(res, 403, { success: false, message: 'Forbidden: Administrator role required.' });
+    }
+
+    const { donationId, disputeStatus, disputeNotes, overrideComplete } = req.body || {};
+    if (!donationId || typeof donationId !== 'string') {
+      return sendJson(res, 400, { success: false, message: 'donationId is required.' });
+    }
+    if (!['under_review', 'disputed', 'resolved'].includes(disputeStatus)) {
+      return sendJson(res, 400, { success: false, message: 'disputeStatus must be disputed, under_review, or resolved.' });
+    }
+
+    const notes = String(disputeNotes || '').slice(0, 1000);
+    const nowIso = new Date().toISOString();
+
+    if (useTestVerificationStore(req, donationId)) {
+      const donation = testVerificationDonationsStore.get(donationId);
+      if (!donation) return sendJson(res, 404, { success: false, message: 'Donation not found.' });
+      const timeline = Array.isArray(donation.timeline) ? [...donation.timeline] : [];
+      const nextPatch: Record<string, any> = {
+        disputeStatus,
+        disputeNotes: notes,
+        disputeReviewedBy: user.uid,
+        disputeReviewedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      if (overrideComplete) {
+        nextPatch.status = 'completed';
+        nextPatch.deliveryStatus = 'completed';
+        nextPatch.verificationMethod = 'admin_override';
+        nextPatch.deliveryCompletedAt = nowIso;
+        nextPatch.completedAt = nowIso;
+        nextPatch.deliveredAt = donation.deliveredAt || nowIso;
+      }
+      timeline.push({
+        status: nextPatch.status || donation.status,
+        timestamp: nowIso,
+        actorName: user.email || 'Admin',
+        actorId: user.uid,
+        note: `Admin dispute review (${disputeStatus}): ${notes || 'Reviewed by platform administrator.'}`,
+      });
+      nextPatch.timeline = timeline;
+      testVerificationDonationsStore.set(donationId, { ...donation, ...nextPatch });
+      testVerificationAuditLogsStore.push({
+        id: `audit_${Date.now()}`,
+        action: 'ADMIN_DISPUTE_REVIEW',
+        performedBy: user.uid,
+        targetId: donationId,
+        details: `Admin dispute status=${disputeStatus}${overrideComplete ? ' (overrideComplete)' : ''}: ${notes}`,
+        timestamp: nowIso,
+      });
+      return sendJson(res, 200, { success: true, message: `Dispute marked as ${disputeStatus}.` });
+    }
+
+    const firestore = adminDb();
+    const result = await firestore.runTransaction(async (tx) => {
+      const donRef = firestore.collection('donations').doc(donationId);
+      const donSnap = await tx.get(donRef);
+      if (!donSnap.exists) return { ok: false, status: 404, message: 'Donation not found.' };
+      const donation = donSnap.data() || {};
+      const ts = FieldValue.serverTimestamp();
+      const timeline = Array.isArray(donation.timeline) ? [...donation.timeline] : [];
+
+      const nextPatch: Record<string, any> = {
+        disputeStatus,
+        disputeNotes: notes,
+        disputeReviewedBy: user.uid,
+        disputeReviewedAt: ts,
+        updatedAt: ts,
+      };
+      if (overrideComplete) {
+        nextPatch.status = 'completed';
+        nextPatch.deliveryStatus = 'completed';
+        nextPatch.verificationMethod = 'admin_override';
+        nextPatch.deliveryCompletedAt = ts;
+        nextPatch.completedAt = ts;
+        nextPatch.deliveredAt = donation.deliveredAt || ts;
+      }
+      timeline.push({
+        status: nextPatch.status || donation.status,
+        timestamp: nowIso,
+        actorName: user.email || 'Administrator',
+        actorId: user.uid,
+        note: `Admin dispute review (${disputeStatus}): ${notes || 'Reviewed by platform administrator.'}`,
+      });
+      nextPatch.timeline = timeline;
+      tx.update(donRef, nextPatch);
+
+      const auditRef = firestore.collection('auditLogs').doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        action: 'ADMIN_DISPUTE_REVIEW',
+        performedBy: user.uid,
+        targetId: donationId,
+        details: `Admin dispute status=${disputeStatus}${overrideComplete ? ' (overrideComplete)' : ''}: ${notes}`,
+        timestamp: nowIso,
+      });
+
+      return { ok: true, status: 200, message: `Dispute marked as ${disputeStatus}.` };
+    });
+
+    if (!result.ok) return sendJson(res, result.status, { success: false, message: result.message });
+    return sendJson(res, 200, { success: true, message: result.message });
+  } catch (error: any) {
+    if (isCredentialOrPermissionError(error)) {
+      return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
+    }
+    return sendJson(res, 500, { success: false, message: error.message || 'Failed to review dispute.' });
   }
 });
 

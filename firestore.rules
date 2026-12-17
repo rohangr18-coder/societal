@@ -138,6 +138,37 @@ service cloud.firestore {
       );
     }
 
+    // Verification, OTP, confirmation, and audit fields are SERVER-ONLY
+    function modifiesProtectedVerificationFields() {
+      return incoming().diff(existing()).affectedKeys().hasAny([
+        'deliveryOtpHash',
+        'deliveryOtpSalt',
+        'deliveryOtpExpiresAt',
+        'deliveryOtpVerifiedAt',
+        'deliveryOtpUsed',
+        'deliveryOtpAttempts',
+        'pickupOtpHash',
+        'pickupOtpSalt',
+        'pickupOtpExpiresAt',
+        'pickupOtpVerifiedAt',
+        'pickupOtpUsed',
+        'pickupOtpAttempts',
+        'recipientConfirmedAt',
+        'recipientConfirmedBy',
+        'verificationMethod',
+        'deliveryCompletedAt',
+        'deliveryStatus',
+        'deliveredAt',
+        'completedAt',
+        'disputeStatus',
+        'disputeNotes',
+        'disputeFlaggedBy',
+        'disputeFlaggedAt',
+        'disputeReviewedBy',
+        'disputeReviewedAt'
+      ]);
+    }
+
     // Donations collection
     match /donations/{donationId} {
       allow read: if true;
@@ -149,41 +180,52 @@ service cloud.firestore {
         incoming().category is string && incoming().category.size() <= 64 &&
         incoming().quantity is number &&
         incoming().unit is string && incoming().unit.size() <= 32 &&
-        incoming().status in ['available', 'requested'];
+        incoming().status in ['available', 'requested'] &&
+        !incoming().keys().hasAny([
+          'deliveryOtpHash', 'deliveryOtpSalt', 'deliveryOtpExpiresAt',
+          'deliveryOtpVerifiedAt', 'deliveryOtpUsed', 'deliveryOtpAttempts',
+          'pickupOtpHash', 'pickupOtpSalt', 'pickupOtpExpiresAt',
+          'pickupOtpVerifiedAt', 'pickupOtpUsed', 'pickupOtpAttempts',
+          'recipientConfirmedAt', 'recipientConfirmedBy', 'verificationMethod',
+          'deliveryCompletedAt', 'deliveredAt', 'completedAt',
+          'disputeStatus', 'disputeNotes', 'disputeReviewedBy', 'disputeReviewedAt'
+        ]);
 
       allow update: if isSignedIn() && (
         isAdmin() ||
-        // 1. Donor: can edit their own listing before pickup; cannot alter donorId
-        (existing().donorId == request.auth.uid &&
-         incoming().donorId == request.auth.uid &&
-         existing().status in ['available', 'requested', 'accepted'] &&
-         incoming().status in ['available', 'requested', 'accepted', 'cancelled'] &&
-         isValidStatusTransition(existing().status, incoming().status)) ||
-        // 2. NGO: claims available or requested donation; moves available/requested -> requested/accepted
-        (hasRole('ngo') &&
-         incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'assignedNgoId', 'assignedNgoName', 'updatedAt', 'pickupDeadline',
-          'pickupDate', 'availableFrom', 'availableUntil', 'collectionDeadline', 'preferredPickupTime', 'timeZone',
-          'claimLock', 'timeline', 'dropoffAddress', 'dropoffLatitude', 'dropoffLongitude'
-        ]) &&
-         incoming().assignedNgoId == request.auth.uid &&
-         existing().status in ['available', 'requested'] &&
-         incoming().status in ['requested', 'accepted'] &&
-         isValidStatusTransition(existing().status, incoming().status)) ||
-        // 3. Volunteer: accepts task, advances delivery progress, or releases assignment before pickup
-        ((hasRole('volunteer') || hasRole('donor') || exists(/databases/$(database)/documents/volunteerProfiles/$(request.auth.uid))) &&
-         incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'assignedVolunteerId', 'assignedVolunteerName', 'assignedVolunteerPhone',
-          'acceptedAt', 'pickedUpAt', 'deliveredAt', 'completedAt', 'claimLock',
-          'pickupDeadline', 'pickupDate', 'availableFrom', 'availableUntil', 'collectionDeadline', 'timeZone',
-          'dropoffAddress', 'dropoffLatitude', 'dropoffLongitude', 'updatedAt', 'timeline'
-        ]) &&
-         (incoming().assignedVolunteerId == request.auth.uid ||
-          (existing().assignedVolunteerId == request.auth.uid && (incoming().assignedVolunteerId == '' || incoming().assignedVolunteerId == null))) &&
-         (!('assignedVolunteerId' in existing()) || existing().assignedVolunteerId == null || existing().assignedVolunteerId == '' || existing().assignedVolunteerId == request.auth.uid) &&
-         existing().status in ['available', 'requested', 'accepted', 'scheduled', 'picked_up'] &&
-         incoming().status in ['available', 'requested', 'accepted', 'scheduled', 'in_transit', 'cancelled'] &&
-         (incoming().status == existing().status || isValidStatusTransition(existing().status, incoming().status)))
+        (!modifiesProtectedVerificationFields() && (
+          // 1. Donor: can edit their own listing before pickup; cannot alter donorId or verification fields
+          (existing().donorId == request.auth.uid &&
+           incoming().donorId == request.auth.uid &&
+           existing().status in ['available', 'requested', 'accepted'] &&
+           incoming().status in ['available', 'requested', 'accepted', 'cancelled'] &&
+           isValidStatusTransition(existing().status, incoming().status)) ||
+          // 2. NGO: claims available or requested donation; moves available/requested -> requested/accepted
+          (hasRole('ngo') &&
+           incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedNgoId', 'assignedNgoName', 'updatedAt', 'pickupDeadline',
+            'pickupDate', 'availableFrom', 'availableUntil', 'collectionDeadline', 'preferredPickupTime', 'timeZone',
+            'claimLock', 'timeline', 'dropoffAddress', 'dropoffLatitude', 'dropoffLongitude'
+          ]) &&
+           incoming().assignedNgoId == request.auth.uid &&
+           existing().status in ['available', 'requested'] &&
+           incoming().status in ['requested', 'accepted'] &&
+           isValidStatusTransition(existing().status, incoming().status)) ||
+          // 3. Volunteer: accepts task, advances delivery progress to in_transit, or releases assignment before pickup
+          ((hasRole('volunteer') || hasRole('donor') || exists(/databases/$(database)/documents/volunteerProfiles/$(request.auth.uid))) &&
+           incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'assignedVolunteerId', 'assignedVolunteerName', 'assignedVolunteerPhone',
+            'acceptedAt', 'pickedUpAt', 'claimLock',
+            'pickupDeadline', 'pickupDate', 'availableFrom', 'availableUntil', 'collectionDeadline', 'timeZone',
+            'dropoffAddress', 'dropoffLatitude', 'dropoffLongitude', 'updatedAt', 'timeline'
+          ]) &&
+           (incoming().assignedVolunteerId == request.auth.uid ||
+            (existing().assignedVolunteerId == request.auth.uid && (incoming().assignedVolunteerId == '' || incoming().assignedVolunteerId == null))) &&
+           (!('assignedVolunteerId' in existing()) || existing().assignedVolunteerId == null || existing().assignedVolunteerId == '' || existing().assignedVolunteerId == request.auth.uid) &&
+           existing().status in ['available', 'requested', 'accepted', 'scheduled', 'picked_up'] &&
+           incoming().status in ['available', 'requested', 'accepted', 'scheduled', 'in_transit', 'cancelled'] &&
+           (incoming().status == existing().status || isValidStatusTransition(existing().status, incoming().status)))
+        ))
       );
 
       allow delete: if isAdmin() || (isSignedIn() && existing().donorId == request.auth.uid && existing().status == 'available');
@@ -258,9 +300,9 @@ service cloud.firestore {
       );
     }
 
-    // QR, PIN & OTP Verification Records
-    // Server-only access: deny all client reads & writes so OTP hashes/salts and handover tokens
-    // are never exposed directly in Firestore (served via authenticated /api/verify/* endpoints).
+    // OTP Verification Records
+    // Server-only access: deny all client reads & writes so OTP hashes/salts
+    // are never exposed directly in Firestore (managed via authenticated /api/verify/* endpoints).
     match /verifications/{donationId} {
       allow read: if false;
       allow write: if false; // server-only writes!

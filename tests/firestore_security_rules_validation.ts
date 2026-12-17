@@ -303,6 +303,33 @@ function runFirestoreRulesValidation() {
   assert(trackingSection.includes('isAdmin()'), 'Live tracking readable by admin');
 
   // ====================================================
+  // TEST SUITE 7: Protected OTP & Delivery Verification Fields
+  // ====================================================
+  console.log('\n--- Test Suite 7: Protected OTP & Confirmation Fields ---');
+  assert(
+    rulesContent.includes('function modifiesProtectedVerificationFields()'),
+    'firestore.rules defines modifiesProtectedVerificationFields() guard'
+  );
+  const protectedFields = [
+    'deliveryOtpHash',
+    'deliveryOtpExpiresAt',
+    'deliveryOtpVerifiedAt',
+    'deliveryOtpUsed',
+    'deliveryOtpAttempts',
+    'recipientConfirmedAt',
+    'recipientConfirmedBy',
+    'verificationMethod',
+    'deliveryCompletedAt',
+    'deliveryStatus',
+  ];
+  for (const field of protectedFields) {
+    assert(
+      rulesContent.includes(`'${field}'`),
+      `firestore.rules protects "${field}" from direct client tampering`
+    );
+  }
+
+  // ====================================================
   // Summary
   // ====================================================
   console.log('\n========================================');

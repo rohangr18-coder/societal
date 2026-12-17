@@ -12,6 +12,24 @@ export type DonationStatus =
   | 'cancelled'
   | 'expired';
 
+export type DeliveryWorkflowStatus =
+  | 'pending_assignment'
+  | 'volunteer_assigned'
+  | 'pickup_completed'
+  | 'out_for_delivery'
+  | 'awaiting_delivery_verification'
+  | 'otp_verified'
+  | 'delivery_confirmed'
+  | 'completed';
+
+export type VerificationMethod =
+  | 'otp'
+  | 'recipient_confirmation'
+  | 'otp_and_recipient'
+  | 'admin_override';
+
+export type DisputeStatus = 'none' | 'disputed' | 'under_review' | 'resolved';
+
 export interface TimelineEntry {
   status: DonationStatus;
   timestamp: string;
@@ -85,6 +103,7 @@ export interface Donation {
   allergens?: string;
   imageUrl?: string;
   status: DonationStatus;
+  deliveryStatus?: DeliveryWorkflowStatus;
   assignedNgoId?: string;
   assignedNgoName?: string;
   assignedVolunteerId?: string;
@@ -97,6 +116,25 @@ export interface Donation {
   pickedUpAt?: string;
   deliveredAt?: string;
   completedAt?: string;
+  // Firebase OTP Verification & Recipient Confirmation fields
+  deliveryOtpExpiresAt?: string;
+  deliveryOtpVerifiedAt?: any;
+  deliveryOtpUsed?: boolean;
+  deliveryOtpAttempts?: number;
+  pickupOtpExpiresAt?: string;
+  pickupOtpVerifiedAt?: any;
+  pickupOtpUsed?: boolean;
+  pickupOtpAttempts?: number;
+  recipientConfirmedAt?: any;
+  recipientConfirmedBy?: string;
+  verificationMethod?: VerificationMethod;
+  deliveryCompletedAt?: any;
+  disputeStatus?: DisputeStatus;
+  disputeNotes?: string;
+  disputeFlaggedBy?: string;
+  disputeFlaggedAt?: any;
+  disputeReviewedBy?: string;
+  disputeReviewedAt?: any;
   claimLock?: string;
   timeline?: TimelineEntry[];
   createdAt: string;
@@ -224,16 +262,31 @@ export type SupportedLanguage = 'en' | 'kn' | 'hi' | 'ta';
 
 export interface VerificationRecord {
   donationId: string;
-  pickupToken: string;
-  deliveryToken: string;
-  pickupPin: string; // 6-digit short fallback PIN
-  deliveryPin: string; // 6-digit short fallback PIN
+  pickupOtpHash?: string;
+  pickupOtpSalt?: string;
+  pickupOtpExpiresAt?: string;
+  pickupOtpUsed?: boolean;
+  pickupOtpVerifiedAt?: any;
+  pickupOtpAttempts?: number;
+  deliveryOtpHash?: string;
+  deliveryOtpSalt?: string;
+  deliveryOtpExpiresAt?: string;
+  deliveryOtpUsed?: boolean;
+  deliveryOtpVerifiedAt?: any;
+  deliveryOtpAttempts?: number;
+  recipientConfirmedAt?: any;
+  recipientConfirmedBy?: string;
+  verificationMethod?: VerificationMethod;
+  deliveryCompletedAt?: any;
+  deliveryStatus?: DeliveryWorkflowStatus;
   pickupUsed: boolean;
   deliveryUsed: boolean;
+  pickupAttempts?: number;
+  deliveryAttempts?: number;
   pickedUpAt?: string;
   pickedUpBy?: string;
   pickedUpByName?: string;
-  deliveredAt?: string;
+  deliveredAt?: any;
   deliveredBy?: string;
   deliveredByName?: string;
   createdAt: string;

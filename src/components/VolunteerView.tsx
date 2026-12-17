@@ -13,7 +13,6 @@ import {
   LayoutGrid,
   Map as MapIcon,
   Layers,
-  Camera,
 } from 'lucide-react';
 import { Donation, VolunteerProfile, DonationStatus } from '../types';
 import { useAuth } from '../context/AuthContext';
@@ -22,6 +21,7 @@ import {
   acceptDonationByVolunteer,
   cancelVolunteerCollection,
   transitionCollectionStatus,
+  verifyDeliveryWithOtp,
   getVolunteerProfile,
   saveVolunteerProfile,
   subscribeNotifications,
@@ -31,14 +31,13 @@ import { isDonationExpired as checkFoodSafetyExpired } from '../utils/foodSafety
 import { LiveTrackingMap } from './LiveTrackingMap';
 import { VolunteerNotificationsSlideOver } from './VolunteerNotificationsSlideOver';
 import { VolunteerClusterMap } from './VolunteerClusterMap';
-import { VolunteerQRScannerModal } from './VolunteerQRScannerModal';
 import { AvailableCollectionCard } from './volunteer/AvailableCollectionCard';
 import { ActiveCollectionCard } from './volunteer/ActiveCollectionCard';
 import { VolunteerHistoryTab } from './volunteer/VolunteerHistoryTab';
 import { VolunteerSettingsTab } from './volunteer/VolunteerSettingsTab';
 import { VolunteerCancellationModal } from './volunteer/VolunteerCancellationModal';
 import { VolunteerStatsHeader } from './volunteer/VolunteerStatsHeader';
-import { QRVerificationModal } from './QRVerificationModal';
+import { OtpVerificationModal } from './OtpVerificationModal';
 import {
   isFcmSupported,
   enableVolunteerPushNotifications,
@@ -103,15 +102,12 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
   const [notificationsOpen, setNotificationsOpen] = useState<boolean>(false);
   const [unreadNotifCount, setUnreadNotifCount] = useState<number>(0);
 
-  // Volunteer QR Scanner modal state
-  const [scannerOpen, setScannerOpen] = useState<boolean>(false);
-
-  // Delivery & Pickup QR Verification modal state
-  const [qrModal, setQrModal] = useState<{
+  // Delivery & Pickup 6-digit OTP Verification modal state
+  const [otpModal, setOtpModal] = useState<{
     isOpen: boolean;
-    mode: 'scan_pickup' | 'scan_delivery';
+    mode: 'verify_pickup' | 'verify_delivery';
     donation: Donation | null;
-  }>({ isOpen: false, mode: 'scan_pickup', donation: null });
+  }>({ isOpen: false, mode: 'verify_pickup', donation: null });
 
   // Subscribe to real-time notifications for unread count indicator
   useEffect(() => {
@@ -453,11 +449,11 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
         });
         return;
       }
-      setScannerOpen(true);
+      setOtpModal({ isOpen: true, mode: 'verify_pickup', donation });
       return;
     }
     if (nextStatus === 'delivered') {
-      setQrModal({ isOpen: true, mode: 'scan_delivery', donation });
+      setOtpModal({ isOpen: true, mode: 'verify_delivery', donation });
       return;
     }
 
@@ -671,20 +667,10 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
           <span>Radius & Preferences</span>
         </button>
 
-        {/* QR Code Scanner to scan Donor's display screen and trigger pickup */}
-        <button
-          onClick={() => setScannerOpen(true)}
-          className="ml-auto px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 bg-gradient-to-r from-emerald-700 to-teal-800 hover:from-emerald-800 hover:to-teal-900 text-white shadow-xs transition-all cursor-pointer"
-          title="Scan Donor Display Screen to Verify Pickup"
-        >
-          <Camera className="w-4 h-4" />
-          <span>Scan Donor Screen</span>
-        </button>
-
         {/* Slide-over Recent Notifications Action Button */}
         <button
           onClick={() => setNotificationsOpen(true)}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-all cursor-pointer border ${
+          className={`ml-auto px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-2 transition-all cursor-pointer border ${
             unreadNotifCount > 0
               ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100 shadow-xs'
               : 'bg-white text-stone-700 border-stone-200 hover:bg-stone-50'
@@ -884,12 +870,24 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
                   donation={donation}
                   statusUpdating={statusUpdating}
                   onCancel={(d) => setCancelModalDonation(d)}
-                  onScanPickup={() => setScannerOpen(true)}
-                  onScanDelivery={(d) => setQrModal({ isOpen: true, mode: 'scan_delivery', donation: d })}
+                  onOpenVerifyPickup={(d) => setOtpModal({ isOpen: true, mode: 'verify_pickup', donation: d })}
+                  onOpenVerifyDelivery={(d) => setOtpModal({ isOpen: true, mode: 'verify_delivery', donation: d })}
+                  onVerifyDeliveryOtp={async (d, otp) => {
+                    const actorName =
+                      userProfile?.displayName || currentUser?.email?.split('@')[0] || 'Volunteer Courier';
+                    const res = await verifyDeliveryWithOtp(d.id, otp, actorName);
+                    setActionMessage({
+                      type: res.success ? 'success' : 'error',
+                      text: res.message,
+                    });
+                    if (res.success && res.deliveryStatus === 'completed') {
+                      setActiveTab('history');
+                    }
+                    return { success: res.success, message: res.message };
+                  }}
                   onTransitionStatus={handleTransitionStatus}
                 />
               ))}
-              {/* Active collections card: Scan Donor Screen to Verify */}
             </>
           )}
         </div>
@@ -940,20 +938,25 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
         onConfirm={handleConfirmCancel}
       />
 
-      {/* Handover Delivery QR Verification Modal */}
-      {qrModal.isOpen && qrModal.donation && (
-        <QRVerificationModal
-          isOpen={qrModal.isOpen}
-          mode={qrModal.mode}
-          donation={qrModal.donation}
-          onClose={() => setQrModal({ isOpen: false, mode: 'scan_pickup', donation: null })}
+      {/* Pickup & Delivery 6-Digit OTP Verification Modal */}
+      {otpModal.isOpen && otpModal.donation && (
+        <OtpVerificationModal
+          isOpen={otpModal.isOpen}
+          mode={otpModal.mode}
+          donation={otpModal.donation}
+          currentUserId={currentUser?.uid || ''}
+          currentUserName={userProfile?.displayName || currentUser?.email?.split('@')[0] || 'Volunteer Courier'}
+          onClose={() => setOtpModal({ isOpen: false, mode: 'verify_pickup', donation: null })}
           onSuccess={() => {
-            setQrModal({ isOpen: false, mode: 'scan_pickup', donation: null });
+            const wasDelivery = otpModal.mode === 'verify_delivery';
+            setOtpModal({ isOpen: false, mode: 'verify_pickup', donation: null });
             setActionMessage({
               type: 'success',
-              text: 'Delivery handover successfully verified! Food rescue completed.',
+              text: wasDelivery
+                ? 'Delivery OTP verified successfully!'
+                : 'Pickup OTP verified! Food is now marked as picked up.',
             });
-            setActiveTab('history');
+            setActiveTab(wasDelivery ? 'history' : 'active');
           }}
         />
       )}
@@ -966,20 +969,6 @@ export const VolunteerView: React.FC<VolunteerViewProps> = ({
         donations={donations}
         onSelectDonation={onSelectDonation}
         onNavigateTab={(tab) => setActiveTab(tab as any)}
-      />
-
-      {/* Volunteer QR Scanner for Donor Display Screens */}
-      <VolunteerQRScannerModal
-        isOpen={scannerOpen}
-        onClose={() => setScannerOpen(false)}
-        donations={donations}
-        onPickupVerified={(donationId) => {
-          setActionMessage({
-            type: 'success',
-            text: `Pickup verified! Donation #${donationId.slice(0, 8)} has been confirmed and marked as picked up.`,
-          });
-          setActiveTab('active');
-        }}
       />
     </div>
   );

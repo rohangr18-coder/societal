@@ -172,42 +172,50 @@ function runTests() {
   assert(matchResults[0].score > matchResults[1].score, 'Near NGO achieved higher compatibility score');
   assert(matchResults[0].summaryExplanation.includes('recommended'), 'Includes transparent data-grounded explanation');
 
-  // TEST 6: QR Verification Token Validation & Replay Prevention
-  console.log('\n--- Test Suite 6: QR Verification & Replay Protection ---');
-  interface MockVerification {
-    pickupToken: string;
-    pickupPin: string;
-    pickupUsed: boolean;
+  // TEST 6: 6-Digit OTP Verification & Replay Prevention
+  console.log('\n--- Test Suite 6: 6-Digit OTP Verification & Replay Protection ---');
+  interface MockOtpVerification {
+    pickupOtpHash: string;
+    pickupOtpExpiresAt: number;
+    pickupOtpUsed: boolean;
   }
 
-  const mockVerDoc: MockVerification = {
-    pickupToken: 'PKUP-ABCDEF12',
-    pickupPin: '584920',
-    pickupUsed: false,
+  const mockVerDoc: MockOtpVerification = {
+    pickupOtpHash: 'hash_584920',
+    pickupOtpExpiresAt: Date.now() + 15 * 60 * 1000,
+    pickupOtpUsed: false,
   };
 
-  function simulateScan(doc: MockVerification, input: string): { success: boolean; error?: string } {
-    if (doc.pickupUsed) {
-      return { success: false, error: 'Replay attack prevented: token already used' };
+  function simulateOtpCheck(doc: MockOtpVerification, input: string): { success: boolean; error?: string } {
+    if (doc.pickupOtpUsed) {
+      return { success: false, error: 'Replay attack prevented: OTP already used' };
     }
-    const clean = input.trim().toUpperCase();
-    if (clean === doc.pickupToken || clean === doc.pickupPin) {
-      doc.pickupUsed = true;
+    if (Date.now() > doc.pickupOtpExpiresAt) {
+      return { success: false, error: 'OTP expired' };
+    }
+    const clean = input.trim();
+    if (/^\d{6}$/.test(clean) && `hash_${clean}` === doc.pickupOtpHash) {
+      doc.pickupOtpUsed = true;
       return { success: true };
     }
-    return { success: false, error: 'Invalid token or PIN' };
+    return { success: false, error: 'Invalid 6-digit OTP' };
   }
 
-  const firstScan = simulateScan(mockVerDoc, 'PKUP-ABCDEF12');
-  assert(firstScan.success === true, 'First valid QR scan succeeds');
-  assert(mockVerDoc.pickupUsed === true, 'Token marked as used upon first validation');
+  const firstVerify = simulateOtpCheck(mockVerDoc, '584920');
+  assert(firstVerify.success === true, 'First valid 6-digit OTP verification succeeds');
+  assert(mockVerDoc.pickupOtpUsed === true, 'OTP marked as used upon first validation');
 
-  const replayScan = simulateScan(mockVerDoc, 'PKUP-ABCDEF12');
-  assert(replayScan.success === false, 'Replayed token correctly blocked and rejected');
-  assert(Boolean(replayScan.error?.includes('Replay attack prevented')), 'Replay error message returned');
+  const replayVerify = simulateOtpCheck(mockVerDoc, '584920');
+  assert(replayVerify.success === false, 'Replayed OTP correctly blocked and rejected');
+  assert(Boolean(replayVerify.error?.includes('Replay attack prevented')), 'Replay error message returned');
 
-  const invalidScan = simulateScan(mockVerDoc, 'PKUP-WRONG999');
-  assert(invalidScan.success === false, 'Invalid token rejected');
+  const freshDoc: MockOtpVerification = {
+    pickupOtpHash: 'hash_123456',
+    pickupOtpExpiresAt: Date.now() + 15 * 60 * 1000,
+    pickupOtpUsed: false,
+  };
+  const invalidOtpCheck = simulateOtpCheck(freshDoc, '999999');
+  assert(invalidOtpCheck.success === false, 'Invalid 6-digit OTP rejected');
 
   // TEST 7: Multilingual Dictionary Integrity
   console.log('\n--- Test Suite 7: Multilingual Dictionary Integrity ---');
@@ -222,7 +230,8 @@ function runTests() {
     'status.available',
     'status.delivered',
     'safety.twoHourRule',
-    'qr.pickupTitle',
+    'otp.pickupTitle',
+    'otp.confirmReceived',
     'tracking.title',
     'mithra.name',
   ];

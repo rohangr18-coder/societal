@@ -17,21 +17,33 @@ import {
   Share2,
   Navigation,
   ExternalLink,
-  QrCode,
+  KeyRound,
+  ShieldCheck,
   Radio,
   Calendar,
+  Flag,
 } from 'lucide-react';
 import { Donation, DonationStatus } from '../types';
 import { useAuth } from '../context/AuthContext';
-import { claimDonationByNgo, updateDonationStatus } from '../services/dbService';
+import {
+  claimDonationByNgo,
+  updateDonationStatus,
+  confirmDeliveryReceived,
+  flagDeliveryDispute,
+} from '../services/dbService';
 import { GoogleRescueMap } from './GoogleRescueMap';
-import { QRVerificationModal } from './QRVerificationModal';
+import { OtpVerificationModal, OtpVerificationMode } from './OtpVerificationModal';
 import { LiveTrackingModal } from './LiveTrackingModal';
 import { SmartMatchModal } from './SmartMatchModal';
 import { RescueTimeline } from './RescueTimeline';
 import { PickupCountdownTimer } from './PickupCountdownTimer';
 import { useLanguage } from '../context/LanguageContext';
 import { isDonationExpired } from '../utils/foodSafety';
+import {
+  getLogicalDeliveryStatus,
+  getVerificationMethodLabel,
+  formatTimestamp,
+} from '../utils/deliveryWorkflow';
 
 interface DonationDetailModalProps {
   donation: Donation | null;
@@ -49,10 +61,15 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
   const [aiInsightLoading, setAiInsightLoading] = useState(false);
   const [aiInsight, setAiInsight] = useState<string | null>(null);
 
-  const [qrModal, setQrModal] = useState<{
+  const [otpModal, setOtpModal] = useState<{
     isOpen: boolean;
-    mode: 'show_pickup' | 'scan_pickup' | 'show_delivery' | 'scan_delivery';
+    mode: OtpVerificationMode;
   }>({ isOpen: false, mode: 'show_pickup' });
+  const [confirmReceiptOpen, setConfirmReceiptOpen] = useState(false);
+  const [confirmingReceipt, setConfirmingReceipt] = useState(false);
+  const [disputeOpen, setDisputeOpen] = useState(false);
+  const [disputeReason, setDisputeReason] = useState('');
+  const [flaggingDispute, setFlaggingDispute] = useState(false);
   const [trackingModalOpen, setTrackingModalOpen] = useState(false);
   const [smartMatchModalOpen, setSmartMatchModalOpen] = useState(false);
 
@@ -61,6 +78,11 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
   const isOwner = currentUser?.uid === donation.donorId;
   const isAssignedNgo = currentUser?.uid === donation.assignedNgoId;
   const isAssignedVolunteer = currentUser?.uid === donation.assignedVolunteerId;
+  const isAuthorizedRecipient = Boolean(
+    currentUser &&
+      (isAdmin || (donation.assignedNgoId ? isAssignedNgo : isOwner))
+  );
+  const logicalStatus = getLogicalDeliveryStatus(donation);
 
   // Food safety expiration evaluation
   const expirationCheck = isDonationExpired(donation);
@@ -122,6 +144,50 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
       setErrorMsg(err.message || 'Status transition failed');
     } finally {
       setLoadingAction(false);
+    }
+  };
+
+  const handleConfirmReceived = async () => {
+    if (!currentUser) return;
+    setConfirmingReceipt(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const actorName = userProfile?.displayName || currentUser.email?.split('@')[0] || 'Recipient';
+      const res = await confirmDeliveryReceived(donation.id, actorName);
+      if (res.success) {
+        setSuccessMsg(res.message);
+        setConfirmReceiptOpen(false);
+        if (onRefresh) onRefresh();
+      } else {
+        setErrorMsg(res.message);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Could not confirm receipt.');
+    } finally {
+      setConfirmingReceipt(false);
+    }
+  };
+
+  const handleFlagDispute = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!disputeReason.trim()) return;
+    setFlaggingDispute(true);
+    setErrorMsg(null);
+    try {
+      const res = await flagDeliveryDispute(donation.id, disputeReason.trim());
+      if (res.success) {
+        setSuccessMsg(res.message);
+        setDisputeOpen(false);
+        setDisputeReason('');
+        if (onRefresh) onRefresh();
+      } else {
+        setErrorMsg(res.message);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to report dispute.');
+    } finally {
+      setFlaggingDispute(false);
     }
   };
 
@@ -400,17 +466,61 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
             </p>
           </div>
 
-          {/* Interactive Live Tracking & QR Verification Quick Actions */}
-          <div className="p-4 bg-stone-50 border border-stone-200 rounded-2xl flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h4 className="text-xs font-bold text-stone-900 flex items-center gap-1.5">
-                <Radio className="w-4 h-4 text-emerald-600" />
-                Live Verification & Tracking Operations
-              </h4>
-              <p className="text-[11px] text-stone-500 mt-0.5">
-                Cryptographic QR handovers and real-time device GPS telemetry
-              </p>
+          {/* Delivery Verification & Status Overview Card */}
+          <div className="p-4 bg-stone-50 border border-stone-200 rounded-2xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h4 className="text-xs font-bold text-stone-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                  Live OTP Verification & Tracking Operations
+                </h4>
+                <p className="text-[11px] text-stone-500 mt-0.5">
+                  Firebase 6-digit OTP handover verification, recipient confirmation backup, and live GPS telemetry
+                </p>
+              </div>
+              <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${logicalStatus.badgeClass}`}>
+                Step {logicalStatus.step}/8: {logicalStatus.label}
+              </span>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[11px] bg-white p-3 rounded-xl border border-stone-200">
+              <div>
+                <span className="text-stone-400 block">Verification Method</span>
+                <span className="font-bold text-stone-800">
+                  {getVerificationMethodLabel(donation.verificationMethod)}
+                </span>
+              </div>
+              <div>
+                <span className="text-stone-400 block">OTP Status</span>
+                <span className="font-bold text-stone-800">
+                  {donation.deliveryOtpUsed
+                    ? `Verified (${formatTimestamp(donation.deliveryOtpVerifiedAt, 'Completed')})`
+                    : donation.deliveryOtpExpiresAt
+                    ? `Active until ${formatTimestamp(donation.deliveryOtpExpiresAt)}`
+                    : 'Not generated yet'}
+                </span>
+              </div>
+              <div>
+                <span className="text-stone-400 block">Recipient Confirmation</span>
+                <span className="font-bold text-stone-800">
+                  {donation.recipientConfirmedAt
+                    ? `Confirmed (${formatTimestamp(donation.recipientConfirmedAt)})`
+                    : donation.deliveryOtpUsed
+                    ? 'Pending Recipient Confirmation'
+                    : 'Pending'}
+                </span>
+              </div>
+            </div>
+
+            {donation.disputeStatus && donation.disputeStatus !== 'none' && (
+              <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-center justify-between gap-2">
+                <span>
+                  <strong>Dispute Status:</strong> {donation.disputeStatus.replace('_', ' ').toUpperCase()}
+                  {donation.disputeNotes ? ` — ${donation.disputeNotes}` : ''}
+                </span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center gap-2">
               {/* Live Tracking button */}
               {['accepted', 'scheduled', 'picked_up', 'in_transit'].includes(donation.status) && (
@@ -424,57 +534,99 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
                 </button>
               )}
 
-              {/* QR Code Handover Buttons (blocked when expired) */}
+              {/* Pickup OTP Buttons (blocked when expired) */}
               {!isExpired && ['accepted', 'scheduled'].includes(donation.status) && (
                 <>
                   {(isOwner || isAdmin) && (
                     <button
                       type="button"
-                      onClick={() => setQrModal({ isOpen: true, mode: 'show_pickup' })}
+                      onClick={() => setOtpModal({ isOpen: true, mode: 'show_pickup' })}
                       className="bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold text-xs px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
-                      <QrCode className="w-3.5 h-3.5 text-emerald-700" />
-                      Show Pickup QR
+                      <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                      Show Pickup OTP
                     </button>
                   )}
                   {(isVolunteer || isAssignedVolunteer || isAdmin) && (
                     <button
                       type="button"
-                      onClick={() => setQrModal({ isOpen: true, mode: 'scan_pickup' })}
+                      onClick={() => setOtpModal({ isOpen: true, mode: 'verify_pickup' })}
                       className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
                     >
-                      <QrCode className="w-3.5 h-3.5" />
-                      Scan Pickup Handover QR
+                      <KeyRound className="w-3.5 h-3.5" />
+                      Verify Pickup OTP
                     </button>
                   )}
                 </>
               )}
 
-              {donation.status === 'picked_up' && (
+              {/* Delivery OTP Buttons */}
+              {['picked_up', 'in_transit', 'delivered'].includes(donation.status) && (
                 <>
-                  {(isAssignedVolunteer || isAdmin) && (
+                  {(isOwner || isAssignedNgo || isAdmin) && !donation.deliveryOtpUsed && (
                     <button
                       type="button"
-                      onClick={() => setQrModal({ isOpen: true, mode: 'show_delivery' })}
+                      onClick={() => setOtpModal({ isOpen: true, mode: 'show_delivery' })}
                       className="bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold text-xs px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
-                      <QrCode className="w-3.5 h-3.5 text-emerald-700" />
-                      Show Delivery QR
+                      <KeyRound className="w-3.5 h-3.5 text-emerald-700" />
+                      Show / Generate Delivery OTP
                     </button>
                   )}
-                  {(isAssignedNgo || isNgo || isAdmin) && (
+                  {(isAssignedVolunteer || isAdmin) && !donation.deliveryOtpUsed && (
                     <button
                       type="button"
-                      onClick={() => setQrModal({ isOpen: true, mode: 'scan_delivery' })}
+                      onClick={() => setOtpModal({ isOpen: true, mode: 'verify_delivery' })}
                       className="bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
                     >
-                      <QrCode className="w-3.5 h-3.5" />
-                      Confirm Delivery Receipt QR
+                      <KeyRound className="w-3.5 h-3.5" />
+                      Verify Delivery OTP
+                    </button>
+                  )}
+                  {isAuthorizedRecipient && !donation.recipientConfirmedAt && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmReceiptOpen(true)}
+                      className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-3 py-1.5 rounded-xl transition-colors flex items-center gap-1.5 cursor-pointer shadow-2xs"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      Confirm Received
                     </button>
                   )}
                 </>
               )}
+
+              {(isOwner || isAssignedNgo || isAssignedVolunteer) &&
+                ['picked_up', 'in_transit', 'delivered', 'completed'].includes(donation.status) && (
+                  <button
+                    type="button"
+                    onClick={() => setDisputeOpen(!disputeOpen)}
+                    className="ml-auto text-xs font-semibold text-amber-800 hover:text-amber-950 flex items-center gap-1 px-2.5 py-1.5 rounded-xl hover:bg-amber-50 cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5" />
+                    Report Dispute
+                  </button>
+                )}
             </div>
+
+            {disputeOpen && (
+              <form onSubmit={handleFlagDispute} className="pt-2 border-t border-stone-200 flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={disputeReason}
+                  onChange={(e) => setDisputeReason(e.target.value)}
+                  placeholder="Describe delivery discrepancy for admin review..."
+                  className="flex-1 px-3 py-2 text-xs rounded-xl border border-stone-300 bg-white outline-none focus:border-amber-500"
+                />
+                <button
+                  type="submit"
+                  disabled={flaggingDispute || !disputeReason.trim()}
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl disabled:opacity-50"
+                >
+                  {flaggingDispute ? 'Submitting...' : 'Submit Dispute'}
+                </button>
+              </form>
+            )}
           </div>
 
           {/* Location & Interactive Google Map */}
@@ -595,31 +747,47 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
                   </button>
                 )}
 
-                {/* Volunteer Status: Picked Up via Handover Verification */}
-                {donation.status === 'scheduled' && (isAssignedVolunteer || isAdmin || isNgo) && (
+                {/* Volunteer Status: Picked Up via OTP Verification */}
+                {donation.status === 'scheduled' && (isAssignedVolunteer || isAdmin) && (
                   <button
-                    onClick={() => setQrModal({ isOpen: true, mode: 'scan_pickup' })}
+                    onClick={() => setOtpModal({ isOpen: true, mode: 'verify_pickup' })}
                     disabled={loadingAction}
                     className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2 cursor-pointer"
                   >
-                    <Package className="w-4 h-4" />
-                    Verify Pickup Handover
+                    <KeyRound className="w-4 h-4" />
+                    Verify Pickup OTP
                   </button>
                 )}
               </>
             )}
 
-            {/* Volunteer/NGO Status: Delivered via Handover Verification */}
-            {(donation.status === 'picked_up' || donation.status === 'in_transit') && (isAssignedVolunteer || isAssignedNgo || isAdmin) && (
-              <button
-                onClick={() => setQrModal({ isOpen: true, mode: 'scan_delivery' })}
-                disabled={loadingAction}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2 cursor-pointer"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                Verify Delivery at Shelter
-              </button>
-            )}
+            {/* Volunteer: Verify Delivery OTP */}
+            {(donation.status === 'picked_up' || donation.status === 'in_transit') &&
+              (isAssignedVolunteer || isAdmin) &&
+              !donation.deliveryOtpUsed && (
+                <button
+                  onClick={() => setOtpModal({ isOpen: true, mode: 'verify_delivery' })}
+                  disabled={loadingAction}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  Verify Delivery OTP
+                </button>
+              )}
+
+            {/* Recipient Backup: Confirm Received */}
+            {['picked_up', 'in_transit', 'delivered'].includes(donation.status) &&
+              isAuthorizedRecipient &&
+              !donation.recipientConfirmedAt && (
+                <button
+                  onClick={() => setConfirmReceiptOpen(true)}
+                  disabled={loadingAction || confirmingReceipt}
+                  className="bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs px-4 py-2.5 rounded-xl flex items-center gap-2 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  Confirm Received
+                </button>
+              )}
 
             {/* Donor cancel before pickup */}
             {(isOwner || isAdmin) && ['available', 'requested'].includes(donation.status) && (
@@ -637,12 +805,53 @@ export const DonationDetailModal: React.FC<DonationDetailModalProps> = ({ donati
         </div>
       </div>
 
+      {/* Recipient Confirmation Dialog */}
+      {confirmReceiptOpen && (
+        <div className="fixed inset-0 z-[60] bg-stone-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl border border-stone-200">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-blue-100 text-blue-700 flex items-center justify-center">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-stone-900 text-base">Confirm Food Delivery Received</h3>
+                <p className="text-xs text-stone-500">{donation.foodName} • {donation.quantity} {donation.unit}</p>
+              </div>
+            </div>
+            <p className="text-xs text-stone-600 leading-relaxed">
+              By confirming receipt, your UID and server timestamp will be permanently recorded in the Firebase delivery audit history and this delivery will be marked as confirmed.
+            </p>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmReceiptOpen(false)}
+                disabled={confirmingReceipt}
+                className="px-4 py-2 rounded-xl border border-stone-200 text-xs font-bold text-stone-600 hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmReceived}
+                disabled={confirmingReceipt}
+                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {confirmingReceipt && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Yes, Confirm Received
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Verification & Tracking Modals */}
-      <QRVerificationModal
+      <OtpVerificationModal
         donation={donation}
-        mode={qrModal.mode}
-        isOpen={qrModal.isOpen}
-        onClose={() => setQrModal((prev) => ({ ...prev, isOpen: false }))}
+        mode={otpModal.mode}
+        isOpen={otpModal.isOpen}
+        currentUserId={currentUser?.uid || ''}
+        currentUserName={userProfile?.displayName || currentUser?.email?.split('@')[0] || 'User'}
+        onClose={() => setOtpModal((prev) => ({ ...prev, isOpen: false }))}
         onSuccess={() => {
           if (onRefresh) onRefresh();
         }}

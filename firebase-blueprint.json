@@ -53,12 +53,38 @@
         "imageUrl": { "type": "string", "maxLength": 1024 },
         "status": {
           "type": "string",
-          "enum": ["available", "requested", "accepted", "scheduled", "picked_up", "delivered", "cancelled", "expired"]
+          "enum": ["available", "requested", "accepted", "scheduled", "picked_up", "in_transit", "delivered", "completed", "cancelled", "expired"]
+        },
+        "deliveryStatus": {
+          "type": "string",
+          "enum": [
+            "pending_assignment",
+            "volunteer_assigned",
+            "pickup_completed",
+            "out_for_delivery",
+            "awaiting_delivery_verification",
+            "otp_verified",
+            "delivery_confirmed",
+            "completed"
+          ]
         },
         "assignedNgoId": { "type": "string", "maxLength": 128 },
         "assignedNgoName": { "type": "string", "maxLength": 128 },
         "assignedVolunteerId": { "type": "string", "maxLength": 128 },
         "assignedVolunteerName": { "type": "string", "maxLength": 128 },
+        "deliveryOtpExpiresAt": { "type": "string", "maxLength": 64 },
+        "deliveryOtpVerifiedAt": { "type": "string", "maxLength": 64 },
+        "deliveryOtpUsed": { "type": "boolean" },
+        "deliveryOtpAttempts": { "type": "number" },
+        "recipientConfirmedAt": { "type": "string", "maxLength": 64 },
+        "recipientConfirmedBy": { "type": "string", "maxLength": 128 },
+        "verificationMethod": {
+          "type": "string",
+          "enum": ["otp", "recipient_confirmation", "otp_and_recipient", "admin_override"]
+        },
+        "deliveryCompletedAt": { "type": "string", "maxLength": 64 },
+        "disputeStatus": { "type": "string", "enum": ["none", "disputed", "under_review", "resolved"] },
+        "disputeNotes": { "type": "string", "maxLength": 1000 },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
@@ -147,6 +173,7 @@
         "donorId": { "type": "string", "maxLength": 128 },
         "ngoId": { "type": "string", "maxLength": 128 },
         "volunteerId": { "type": "string", "maxLength": 128 },
+        "verificationMethod": { "type": "string", "maxLength": 64 },
         "deliveredAt": { "type": "string" }
       },
       "required": ["donationId", "quantityKg", "donorId", "ngoId"]
@@ -166,14 +193,27 @@
     },
     "VerificationRecord": {
       "title": "VerificationRecord",
-      "description": "Server-managed cryptographic tokens and one-time PINs for handover verification",
+      "description": "Server-managed salted OTP hashes, expiry, attempt counters, and handover verification metadata",
       "type": "object",
       "properties": {
         "donationId": { "type": "string", "maxLength": 128 },
-        "pickupToken": { "type": "string", "maxLength": 64 },
-        "deliveryToken": { "type": "string", "maxLength": 64 },
-        "pickupPin": { "type": "string", "maxLength": 16 },
-        "deliveryPin": { "type": "string", "maxLength": 16 },
+        "pickupOtpHash": { "type": "string", "maxLength": 128 },
+        "pickupOtpSalt": { "type": "string", "maxLength": 64 },
+        "pickupOtpExpiresAt": { "type": "string", "maxLength": 64 },
+        "pickupOtpUsed": { "type": "boolean" },
+        "pickupOtpVerifiedAt": { "type": "string", "maxLength": 64 },
+        "pickupOtpAttempts": { "type": "number" },
+        "deliveryOtpHash": { "type": "string", "maxLength": 128 },
+        "deliveryOtpSalt": { "type": "string", "maxLength": 64 },
+        "deliveryOtpExpiresAt": { "type": "string", "maxLength": 64 },
+        "deliveryOtpUsed": { "type": "boolean" },
+        "deliveryOtpVerifiedAt": { "type": "string", "maxLength": 64 },
+        "deliveryOtpAttempts": { "type": "number" },
+        "recipientConfirmedAt": { "type": "string", "maxLength": 64 },
+        "recipientConfirmedBy": { "type": "string", "maxLength": 128 },
+        "verificationMethod": { "type": "string", "maxLength": 64 },
+        "deliveryCompletedAt": { "type": "string", "maxLength": 64 },
+        "deliveryStatus": { "type": "string", "maxLength": 64 },
         "pickupUsed": { "type": "boolean" },
         "deliveryUsed": { "type": "boolean" },
         "pickupAttempts": { "type": "number" },
@@ -182,7 +222,7 @@
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
-      "required": ["donationId", "pickupToken", "deliveryToken", "pickupPin", "deliveryPin", "pickupUsed", "deliveryUsed"]
+      "required": ["donationId", "pickupUsed", "deliveryUsed"]
     }
   },
   "firestore": {
@@ -220,7 +260,7 @@
     },
     "/verifications/{donationId}": {
       "schema": { "$ref": "#/entities/VerificationRecord" },
-      "description": "Server-only cryptographic verification records and PINs"
+      "description": "Server-only cryptographic OTP hashes, salts, and verification records"
     }
   }
 }

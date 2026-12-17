@@ -47,7 +47,6 @@ import {
 } from './dbNotificationService';
 import { createAuditLog, recordImpact } from './dbOrgService';
 import { stopLiveTracking } from './dbTrackingService';
-import { verifyPickupWithToken as verifyPickupToken } from './dbVerificationService';
 
 // ----------------------------------------------------
 // Modular Service Re-exports
@@ -517,6 +516,7 @@ export async function acceptDonationByVolunteer(
       ];
       tx.update(donationRef, {
         status: nextStatus,
+        deliveryStatus: 'volunteer_assigned',
         assignedVolunteerId: volunteerUid,
         assignedVolunteerName: volunteerName,
         assignedVolunteerPhone: volunteerPhone || '',
@@ -706,7 +706,7 @@ export async function transitionCollectionStatus(
       if (nextStatus === 'picked_up' || nextStatus === 'delivered') {
         return {
           success: false,
-          message: 'Pickup and delivery must be confirmed with the QR code or PIN handover.',
+          message: 'Pickup and delivery must be confirmed with 6-digit OTP verification or recipient confirmation.',
         };
       }
 
@@ -730,12 +730,19 @@ export async function transitionCollectionStatus(
         timeline: updatedTimeline,
       };
 
-      if ((nextStatus as string) === 'picked_up') {
+      if (nextStatus === 'in_transit') {
+        updates.deliveryStatus = 'out_for_delivery';
+      } else if (nextStatus === 'available' || nextStatus === 'requested') {
+        updates.deliveryStatus = 'pending_assignment';
+      } else if ((nextStatus as string) === 'picked_up') {
         updates.pickedUpAt = now;
+        updates.deliveryStatus = 'pickup_completed';
       } else if ((nextStatus as string) === 'delivered') {
         updates.deliveredAt = now;
+        updates.deliveryStatus = 'otp_verified';
       } else if ((nextStatus as string) === 'completed') {
         updates.completedAt = now;
+        updates.deliveryStatus = 'completed';
       }
 
       tx.update(donationRef, sanitizeForFirestore(updates));
@@ -822,7 +829,7 @@ export async function updateDonationStatus(
   const path = `donations/${donationId}`;
   try {
     if (newStatus === 'picked_up' || newStatus === 'delivered') {
-      throw new Error('Pickup and delivery must be confirmed with the QR code or PIN handover.');
+      throw new Error('Pickup and delivery must be confirmed with 6-digit OTP verification or recipient confirmation.');
     }
 
     const donationRef = doc(db, 'donations', donationId);
@@ -955,17 +962,13 @@ export async function clearAllNotifications(userId: string): Promise<void> {
 }
 
 export {
-  getOrCreateVerification,
   generateVerificationOtp,
-  verifyDeliveryWithToken,
+  getVerificationStatus,
+  verifyPickupWithOtp,
+  verifyDeliveryWithOtp,
+  confirmDeliveryReceived,
+  flagDeliveryDispute,
+  adminReviewDispute,
   getDonationPrivateContact,
 } from './dbVerificationService';
 
-export async function verifyPickupWithToken(
-  donationId: string,
-  token: string,
-  volunteerId: string,
-  volunteerName: string
-): Promise<{ success: boolean; message: string; verifiedAt?: string }> {
-  return verifyPickupToken(donationId, token, volunteerId, volunteerName);
-}

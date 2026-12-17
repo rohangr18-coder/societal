@@ -942,7 +942,7 @@ export const ImpactAnalyticsView: React.FC<ImpactAnalyticsViewProps> = ({ donati
               <div className="pt-6 border-t border-stone-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-xs text-stone-500">
                 <div>
                   <p className="font-bold text-stone-700">ResQBite Verified Algorithmic Operations</p>
-                  <p className="text-[11px]">Certified through Google Maps Geolocation & recipient QR handover verification.</p>
+                  <p className="text-[11px]">Certified through Google Maps Geolocation, 6-digit OTP verification, and recipient confirmation.</p>
                 </div>
                 <div className="text-right text-[11px]">
                   <p className="font-mono text-stone-400">DOC-ID: RQB-IMP-{new Date().getFullYear()}-{filteredDonations.length}</p>

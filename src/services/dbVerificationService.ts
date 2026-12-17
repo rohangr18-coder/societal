@@ -1,6 +1,6 @@
 import { doc, getDoc } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
-import { VerificationRecord } from '../types';
+import { DeliveryWorkflowStatus, DisputeStatus, VerificationMethod } from '../types';
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
   const idToken = await auth.currentUser?.getIdToken();
@@ -22,9 +22,30 @@ function tryParseJson(rawText: string): { valid: boolean; data: any } {
   }
 }
 
-export async function getOrCreateVerification(donationId: string): Promise<VerificationRecord> {
+export interface VerificationStatusSummary {
+  donationId: string;
+  status: string;
+  deliveryStatus: DeliveryWorkflowStatus;
+  verificationMethod?: VerificationMethod;
+  pickupOtpActive?: boolean;
+  pickupOtpExpiresAt?: string | null;
+  pickupOtpUsed?: boolean;
+  pickupOtpVerifiedAt?: string | null;
+  deliveryOtpActive?: boolean;
+  deliveryOtpExpiresAt?: string | null;
+  deliveryOtpUsed?: boolean;
+  deliveryOtpVerifiedAt?: string | null;
+  deliveryOtpAttempts?: number;
+  recipientConfirmedAt?: string | null;
+  recipientConfirmedBy?: string | null;
+  deliveryCompletedAt?: string | null;
+  disputeStatus?: DisputeStatus;
+  disputeNotes?: string;
+}
+
+export async function getVerificationStatus(donationId: string): Promise<VerificationStatusSummary> {
   const headers = await getAuthHeaders();
-  const response = await fetch(`/api/verify/${encodeURIComponent(donationId)}/token`, {
+  const response = await fetch(`/api/verify/${encodeURIComponent(donationId)}/status`, {
     method: 'GET',
     headers,
   });
@@ -34,26 +55,16 @@ export async function getOrCreateVerification(donationId: string): Promise<Verif
 
   if (!valid) {
     throw new Error(
-      `Failed to load verification code (HTTP ${response.status}). Server returned an unexpected response.`
+      `Failed to load verification status (HTTP ${response.status}). Server returned an unexpected response.`
     );
   }
 
   if (!response.ok) {
-    const serverMsg = data?.message || data?.error || `Failed to load verification code (HTTP ${response.status}).`;
-    throw new Error(`${serverMsg} (HTTP ${response.status})`);
+    const serverMsg = data?.message || data?.error || `Failed to load verification status (HTTP ${response.status}).`;
+    throw new Error(serverMsg);
   }
 
-  return {
-    donationId,
-    pickupToken: data.pickupToken || '',
-    pickupPin: data.pickupPin || '',
-    deliveryToken: data.deliveryToken || '',
-    deliveryPin: data.deliveryPin || '',
-    pickupUsed: Boolean(data.pickupUsed),
-    deliveryUsed: Boolean(data.deliveryUsed),
-    createdAt: data.createdAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  };
+  return data as VerificationStatusSummary;
 }
 
 export async function generateVerificationOtp(
@@ -84,16 +95,15 @@ export async function generateVerificationOtp(
   return {
     otp: String(data.otp),
     expiresAt: String(data.expiresAt),
-    expiresInSeconds: Number(data.expiresInSeconds || 600),
+    expiresInSeconds: Number(data.expiresInSeconds || 900),
   };
 }
 
-export async function verifyPickupWithToken(
+export async function verifyPickupWithOtp(
   donationId: string,
-  tokenOrPin: string,
-  volunteerId: string,
+  otp: string,
   volunteerName: string
-): Promise<{ success: boolean; message: string }> {
+): Promise<{ success: boolean; message: string; deliveryStatus?: DeliveryWorkflowStatus }> {
   try {
     const headers = await getAuthHeaders();
     const response = await fetch('/api/verify/pickup', {
@@ -101,8 +111,7 @@ export async function verifyPickupWithToken(
       headers,
       body: JSON.stringify({
         donationId,
-        tokenOrPin,
-        volunteerId,
+        otp: otp.trim(),
         volunteerName,
       }),
     });
@@ -120,7 +129,8 @@ export async function verifyPickupWithToken(
     if (response.ok && data?.success) {
       return {
         success: true,
-        message: data.message || 'Pickup successfully verified! Food is now marked as in transit.',
+        message: data.message || 'Pickup OTP verified! Food is now marked as picked up.',
+        deliveryStatus: data.deliveryStatus,
       };
     }
 
@@ -131,17 +141,21 @@ export async function verifyPickupWithToken(
   } catch (error: any) {
     return {
       success: false,
-      message: error?.message || 'Network error verifying pickup token.',
+      message: error?.message || 'Network error verifying pickup OTP.',
     };
   }
 }
 
-export async function verifyDeliveryWithToken(
+export async function verifyDeliveryWithOtp(
   donationId: string,
-  tokenOrPin: string,
-  verifierId: string,
+  otp: string,
   verifierName: string
-): Promise<{ success: boolean; message: string }> {
+): Promise<{
+  success: boolean;
+  message: string;
+  deliveryStatus?: DeliveryWorkflowStatus;
+  verificationMethod?: VerificationMethod;
+}> {
   try {
     const headers = await getAuthHeaders();
     const response = await fetch('/api/verify/delivery', {
@@ -149,8 +163,7 @@ export async function verifyDeliveryWithToken(
       headers,
       body: JSON.stringify({
         donationId,
-        tokenOrPin,
-        verifierId,
+        otp: otp.trim(),
         verifierName,
       }),
     });
@@ -168,7 +181,9 @@ export async function verifyDeliveryWithToken(
     if (response.ok && data?.success) {
       return {
         success: true,
-        message: data.message || 'Delivery successfully verified! Donation marked as delivered and impact recorded.',
+        message: data.message || 'Delivery OTP verified! Handover recorded.',
+        deliveryStatus: data.deliveryStatus,
+        verificationMethod: data.verificationMethod,
       };
     }
 
@@ -179,8 +194,111 @@ export async function verifyDeliveryWithToken(
   } catch (error: any) {
     return {
       success: false,
-      message: error?.message || 'Network error verifying delivery token.',
+      message: error?.message || 'Network error verifying delivery OTP.',
     };
+  }
+}
+
+export async function confirmDeliveryReceived(
+  donationId: string,
+  recipientName?: string
+): Promise<{
+  success: boolean;
+  message: string;
+  deliveryStatus?: DeliveryWorkflowStatus;
+  verificationMethod?: VerificationMethod;
+}> {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await fetch('/api/verify/confirm-received', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        donationId,
+        recipientName,
+      }),
+    });
+
+    const rawText = await response.text();
+    const { valid, data } = tryParseJson(rawText);
+
+    if (!valid) {
+      return {
+        success: false,
+        message: `Confirmation failed (HTTP ${response.status}). Server returned an unexpected response.`,
+      };
+    }
+
+    if (response.ok && data?.success) {
+      return {
+        success: true,
+        message: data.message || 'Receipt confirmed successfully!',
+        deliveryStatus: data.deliveryStatus,
+        verificationMethod: data.verificationMethod,
+      };
+    }
+
+    return {
+      success: false,
+      message: data?.message || data?.error || `Confirmation failed (HTTP ${response.status}).`,
+    };
+  } catch (error: any) {
+    return {
+      success: false,
+      message: error?.message || 'Network error confirming receipt.',
+    };
+  }
+}
+
+export async function flagDeliveryDispute(
+  donationId: string,
+  reason: string
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await fetch('/api/verify/flag-dispute', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ donationId, reason }),
+    });
+    const rawText = await response.text();
+    const { valid, data } = tryParseJson(rawText);
+    if (!valid) {
+      return { success: false, message: `Dispute report failed (HTTP ${response.status}).` };
+    }
+    if (response.ok && data?.success) {
+      return { success: true, message: data.message || 'Delivery flagged for admin review.' };
+    }
+    return { success: false, message: data?.message || data?.error || 'Could not flag dispute.' };
+  } catch (error: any) {
+    return { success: false, message: error?.message || 'Network error flagging dispute.' };
+  }
+}
+
+export async function adminReviewDispute(
+  donationId: string,
+  disputeStatus: DisputeStatus,
+  disputeNotes: string,
+  overrideComplete = false
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const headers = await getAuthHeaders();
+    const response = await fetch('/api/admin/dispute-review', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ donationId, disputeStatus, disputeNotes, overrideComplete }),
+    });
+    const rawText = await response.text();
+    const { valid, data } = tryParseJson(rawText);
+    if (!valid) {
+      return { success: false, message: `Dispute review failed (HTTP ${response.status}).` };
+    }
+    if (response.ok && data?.success) {
+      return { success: true, message: data.message || 'Dispute review saved.' };
+    }
+    return { success: false, message: data?.message || data?.error || 'Could not save dispute review.' };
+  } catch (error: any) {
+    return { success: false, message: error?.message || 'Network error saving dispute review.' };
   }
 }
 

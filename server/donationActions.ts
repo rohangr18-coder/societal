@@ -86,6 +86,7 @@ export async function handleAcceptVolunteerDonation(req: Request, res: Response)
       const updated = {
         ...donation,
         status: nextStatus,
+        deliveryStatus: 'volunteer_assigned',
         assignedVolunteerId: volunteerUid,
         assignedVolunteerName: actorName,
         assignedVolunteerPhone: contactPhone,
@@ -196,6 +197,7 @@ export async function handleAcceptVolunteerDonation(req: Request, res: Response)
 
       const updateData: Record<string, any> = {
         status: nextStatus,
+        deliveryStatus: 'volunteer_assigned',
         assignedVolunteerId: volunteerUid,
         assignedVolunteerName: actorName,
         assignedVolunteerPhone: contactPhone,

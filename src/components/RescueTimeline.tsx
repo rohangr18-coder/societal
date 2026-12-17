@@ -14,7 +14,8 @@ import {
   Calendar,
   Check,
 } from 'lucide-react';
-import { Donation, DonationStatus, TimelineEntry } from '../types';
+import { Donation, DonationStatus } from '../types';
+import { getLogicalDeliveryStatus, getVerificationMethodLabel, formatTimestamp } from '../utils/deliveryWorkflow';
 
 interface RescueTimelineProps {
   donation: Donation;
@@ -151,15 +152,17 @@ export const RescueTimeline: React.FC<RescueTimelineProps> = ({ donation, classN
       shortLabel: '4. Delivered to Shelter',
       description:
         deliveredStatus === 'completed'
-          ? 'Delivered to shelter and verified with recipient handover code'
+          ? donation.recipientConfirmedAt
+            ? 'Delivered to shelter and confirmed with OTP / recipient confirmation'
+            : 'Delivery OTP verified — pending final recipient confirmation'
           : 'Safe delivery confirmation & community meal impact',
       icon: <CheckCircle2 className="w-4 h-4" />,
       status: deliveredStatus,
-      timestamp: deliveredInfo?.timestamp || donation.deliveredAt || donation.completedAt,
+      timestamp: deliveredInfo?.timestamp || donation.deliveryCompletedAt || donation.deliveredAt || donation.completedAt,
       actor: donation.assignedNgoName,
       details:
         deliveredStatus === 'completed'
-          ? `Impact logged: ≈ ${donation.servings || donation.quantity * 2} meals rescued`
+          ? `Method: ${getVerificationMethodLabel(donation.verificationMethod)} • ≈ ${donation.servings || donation.quantity * 2} meals rescued`
           : `Destination: ${donation.dropoffAddress || donation.assignedNgoName || 'Verified Shelter'}`,
       notes: deliveredInfo?.allNotes,
     },
@@ -218,7 +221,7 @@ export const RescueTimeline: React.FC<RescueTimelineProps> = ({ donation, classN
         </div>
 
         {/* Status Badge */}
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className={`text-xs font-bold px-3 py-1 rounded-xl uppercase tracking-wider ${
               status === 'delivered' || status === 'completed'
@@ -232,7 +235,7 @@ export const RescueTimeline: React.FC<RescueTimelineProps> = ({ donation, classN
                 : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
             }`}
           >
-            {status.replace('_', ' ')}
+            {getLogicalDeliveryStatus(donation).label}
           </span>
         </div>
       </div>
@@ -384,6 +387,18 @@ export const RescueTimeline: React.FC<RescueTimelineProps> = ({ donation, classN
 
           {showDetailedLog && (
             <div className="mt-2 pt-2 space-y-2 border-t border-stone-100 animate-fade-in text-xs">
+              {donation.verificationMethod && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Verification Method:</strong> {getVerificationMethodLabel(donation.verificationMethod)}
+                  </span>
+                  {donation.deliveryCompletedAt && (
+                    <span className="text-[11px]">
+                      Completed: {formatTimestamp(donation.deliveryCompletedAt)}
+                    </span>
+                  )}
+                </div>
+              )}
               {donation.timeline.map((entry, idx) => (
                 <div key={idx} className="flex items-start justify-between gap-2 p-2 rounded-xl bg-stone-50">
                   <div className="space-y-0.5">

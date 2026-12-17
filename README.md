@@ -35,12 +35,12 @@ Designed for real societal impact, engineering college capstone presentations, a
   - Live session recorded in `trackingSessions/{donationId}` with rate-limiting and automatic cleanup when delivered or stopped.
   - Recenter, live marker animation, and 1-click turn-by-turn navigation via Google Maps directions.
 
-### 4. 🔐 Cryptographic QR-Code Handover Verification
-- **Dual-Stage Cryptographic Tokens**:
-  - Stage 1: **Pickup Handover** (Donor displays QR -> Volunteer scans with camera).
-  - Stage 2: **Delivery Receipt** (Shelter displays QR -> Volunteer scans to confirm receipt).
-- **Replay Attack Defense**: Tokens are single-use (`pickupUsed: true`, `deliveryUsed: true`) and checked atomically via Firestore transactions.
-- **Hardware Fallback**: If device camera is unavailable or permission is denied, a secure 6-digit PIN can be typed manually to confirm handover.
+### 4. 🔐 Firebase-Based 6-Digit OTP & Recipient Confirmation
+- **Dual-Stage Cryptographic 6-Digit OTPs**:
+  - Stage 1: **Pickup Handover** (Donor generates 6-digit OTP -> Assigned Volunteer enters it in dashboard).
+  - Stage 2: **Delivery Verification** (Authorized Donor or Receiving NGO displays 6-digit OTP -> Assigned Volunteer verifies it on `/api/verify/delivery`).
+- **Zero-Cost Security & Replay Defense**: Salted SHA-256 hashes stored in server-only Firestore `verifications/{donationId}` with 15-minute expiry, 5-attempt lockout, rate limiting, and atomic single-use `runTransaction` locks.
+- **Free Recipient Confirmation Backup**: Authorized receiving NGO (or donor when unassigned) can click **Confirm Received** to record UID + Firebase server timestamp in delivery audit history.
 
 ### 5. 📊 Verified Food Impact Dashboard
 - **Calculated Exclusively from Authentic Records**:
@@ -56,7 +56,7 @@ Designed for real societal impact, engineering college capstone presentations, a
 
 ### 6. 🌐 Multilingual Localization (English, Kannada, Hindi, Tamil)
 - **Instant Language Switching**: Toggle between **English**, **Kannada (ಕನ್ನಡ)**, **Hindi (हिन्दी)**, and **Tamil (தமிழ்)** via the persistent header dropdown.
-- **Unified Translation Dictionary**: Translates navigation, action buttons, donation statuses, safety rules, QR prompts, tracking telemetries, and Mithra AI suggestions.
+- **Unified Translation Dictionary**: Translates navigation, action buttons, donation statuses, safety rules, OTP verification prompts, tracking telemetries, and Mithra AI suggestions.
 - **Profile Synchronization**: Remembers preferred language across browser sessions and syncs to user profile in Firestore.
 
 ---
@@ -70,7 +70,7 @@ Designed for real societal impact, engineering college capstone presentations, a
 | **Mapping Engine** | Google Maps JavaScript API, `@vis.gl/react-google-maps` |
 | **Authentication & Database** | Firebase Authentication, Cloud Firestore |
 | **AI Reasoning** | Google Gemini API (`gemini-3.8-flash` via `@google/genai`) |
-| **Cryptographic QR** | `qrcode` SVG/Canvas rendering, Browser Camera MediaDevices API |
+| **Delivery Verification** | Salted SHA-256 6-Digit OTP (`crypto.randomInt`), Recipient Confirmation Backup |
 | **Backend & Routing** | Express.js, TypeScript (`tsx`) |
 
 ---
@@ -167,18 +167,18 @@ Configure the following environment variables in **Vercel Project Settings → E
   Authorization: Bearer <CRON_SECRET>
   ```
 
-### 6. Multi-Device & Mobile GPS / Camera Testing
-1. **HTTPS Requirement**: Modern browsers only grant Geolocation and Camera access over HTTPS or `localhost`.
+### 6. Multi-Device & Mobile GPS Testing
+1. **HTTPS Requirement**: Modern browsers only grant Geolocation access over HTTPS or `localhost`.
 2. **Testing on Android**:
    - Open Chrome on Android and visit the hosted URL.
    - Tap **"Use My Current Location"** -> allow "Precise Location".
    - When acting as volunteer courier, tap **"Live GPS Tracking"** -> click **"Agree & Start Broadcasting"** to stream live device telemetry.
-   - Tap **"Scan Pickup Handover QR"** to test native camera barcode detection, or test the 6-digit PIN input fallback.
+   - Enter the donor's 6-digit **Pickup OTP** and recipient's 6-digit **Delivery OTP** to test end-to-end verification.
 3. **Multi-User Testing**:
    - Open an Incognito window or separate browser profile.
    - Sign in as **Donor** in Window 1 and post a donation.
    - Sign in as **NGO** in Window 2 and click **"Smart Match"** -> claim the donation.
-   - Sign in as **Volunteer** in Window 3 -> start live tracking -> verify pickup via QR.
+   - Sign in as **Volunteer** in Window 3 -> start live tracking -> verify pickup & delivery via 6-digit OTP (or test **Confirm Received** in NGO dashboard).
    - Watch Firestore real-time subscriptions update all three browser windows instantly without refreshing!
 
 ---
@@ -193,7 +193,7 @@ The project includes two comprehensive test suites run via `npm test`:
    - Atomic concurrency duplicate-claim safeguards (`claimLock`).
    - Impact calculation methodology (unit normalization and meal equivalents).
    - AI Smart Matching algorithm ranking and transparent explanation generation.
-   - QR verification token validation, one-time use, and replay attack defense.
+   - 6-digit OTP verification, 15-minute expiration, attempt lockouts, recipient confirmation backup, and replay attack defense.
    - Multilingual dictionary completeness across English, Kannada, Hindi, and Tamil.
 
 2. **`tests/mithra_ai_validation.ts`** (18 test assertions):
