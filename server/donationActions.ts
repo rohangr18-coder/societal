@@ -289,10 +289,11 @@ export async function handleAcceptVolunteerDonation(req: Request, res: Response)
       });
     }
 
-    console.error('[accept-volunteer] Server transaction failed:', err);
     if (isCredentialOrPermissionError(err)) {
+      console.warn('[accept-volunteer] Admin Firestore unavailable, returning 503 for client fallback:', err?.message || err);
       return sendJson(503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[accept-volunteer] Server transaction failed:', err);
     return sendJson(503, {
       success: false,
       code: 'ADMIN_UNAVAILABLE',

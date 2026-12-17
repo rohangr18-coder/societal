@@ -110,7 +110,7 @@ service cloud.firestore {
         incoming().fullName is string && incoming().fullName.size() <= 128;
       allow update: if isSignedIn() && (
         isAdmin() ||
-        (existing().userId == request.auth.uid && incoming().userId == request.auth.uid)
+        ((profileId == request.auth.uid || existing().userId == request.auth.uid) && incoming().userId == request.auth.uid)
       );
       allow delete: if isAdmin() || (isSignedIn() && existing().userId == request.auth.uid);
 
@@ -228,7 +228,11 @@ service cloud.firestore {
         ))
       );
 
-      allow delete: if isAdmin() || (isSignedIn() && existing().donorId == request.auth.uid && existing().status == 'available');
+      allow delete: if isAdmin() || (
+        isSignedIn() &&
+        existing().donorId == request.auth.uid &&
+        existing().status in ['available', 'requested', 'accepted', 'scheduled', 'expired']
+      );
 
       // Private contact and sensitive subcollection for this donation
       match /private/{docId} {
@@ -296,6 +300,7 @@ service cloud.firestore {
       );
       allow delete: if isSignedIn() && (
         (existing().volunteerId == request.auth.uid && isDonationVolunteer(donationId)) ||
+        isDonationDonor(donationId) ||
         isAdmin()
       );
     }

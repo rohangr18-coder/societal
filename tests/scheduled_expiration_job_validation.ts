@@ -244,6 +244,11 @@ export async function runScheduledExpirationJobValidation(): Promise<void> {
   assert(serverJobContent.includes('Food Safety Notice: Donation Expired'), 'Donor notification includes food safety notice');
   assert(serverJobContent.includes('DONATION_EXPIRED_SCHEDULED'), 'Scheduled job writes server-side audit logs');
   assert(serverJobContent.includes('activeAssignmentId: \'\''), 'Scheduled job releases assigned courier active assignment');
+  assert(serverJobContent.includes('purgeExpiredDonationRecords'), 'Scheduled job removes stored data for expired donations');
+  assert(serverJobContent.includes('await docSnap.ref.delete()'), 'Scheduled job deletes expired donation document from Firestore');
+  assert(serverJobContent.includes("collection('verifications').doc(donationId).delete()"), 'Scheduled job removes verification record on expiration');
+  assert(dbServiceContent.includes('purgeExpiredDonationData'), 'dbService exposes purgeExpiredDonationData helper');
+  assert(!dbServiceContent.includes("deliveryStatus: 'volunteer_assigned',\n        assignedVolunteerId"), 'Client fallback acceptDonationByVolunteer omits server-protected deliveryStatus field');
 
   console.log(`\n========================================`);
   console.log(`Results: ${passed} Passed, ${failed} Failed`);

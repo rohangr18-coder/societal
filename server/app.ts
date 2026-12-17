@@ -18,6 +18,7 @@ import {
 } from './geminiApi.js';
 import {
   scanAndExpireOverdueDonations,
+  purgeExpiredDonationRecords,
   startExpirationCron,
   stopExpirationCron,
   getExpirationJobStatus,
@@ -502,6 +503,10 @@ apiRouter.post('/notifications/fcm-send', requireAuth, notificationsLimiter, asy
           });
         }
       } catch (checkErr: any) {
+        if (isCredentialOrPermissionError(checkErr)) {
+          console.warn('[FCM Auth] Admin Firestore credentials/IAM unavailable; skipping push dispatch.');
+          return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
+        }
         console.error('[FCM Auth] Donation verification check failure:', checkErr);
         return sendJson(res, 503, { error: 'Service Unavailable: Unable to verify donation permissions' });
       }
@@ -1166,10 +1171,11 @@ apiRouter.get('/verify/:donationId/status', requireAuth, async (req: Request, re
       buildSanitizedVerificationStatusPayload(donationId, donation, verSnap.exists ? verSnap.data() : null)
     );
   } catch (error: any) {
-    console.error('[Verify Status] Error:', error);
     if (isCredentialOrPermissionError(error)) {
+      console.warn('[Verify Status] Admin Firestore credentials/IAM unavailable.');
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[Verify Status] Error:', error);
     return sendJson(res, 500, { success: false, message: error.message || 'Failed to read verification status.' });
   }
 });
@@ -1347,10 +1353,11 @@ apiRouter.post('/verify/:donationId/otp', requireAuth, verificationLimiter, asyn
       expiresInSeconds: txResult.expiresInSeconds,
     });
   } catch (error: any) {
-    console.error('[Verify OTP Generate] Error:', error);
     if (isCredentialOrPermissionError(error)) {
+      console.warn('[Verify OTP Generate] Admin Firestore credentials/IAM unavailable.');
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[Verify OTP Generate] Error:', error);
     return sendJson(res, 500, { success: false, message: error.message || 'Failed to generate OTP.' });
   }
 });
@@ -1479,10 +1486,11 @@ apiRouter.post('/verify/pickup', requireAuth, verificationLimiter, async (req: R
     }
     return sendJson(res, 200, { success: true, message: result.message });
   } catch (error: any) {
-    console.error('[Verify Pickup] Error:', error);
     if (isCredentialOrPermissionError(error)) {
+      console.warn('[Verify Pickup] Admin Firestore credentials/IAM unavailable.');
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[Verify Pickup] Error:', error);
     sendJson(res, 400, { success: false, message: error.message || 'Verification failure' });
   }
 });
@@ -1686,10 +1694,11 @@ apiRouter.post('/verify/delivery', requireAuth, verificationLimiter, async (req:
       verificationMethod: result.verificationMethod,
     });
   } catch (error: any) {
-    console.error('[Verify Delivery] Error:', error);
     if (isCredentialOrPermissionError(error)) {
+      console.warn('[Verify Delivery] Admin Firestore credentials/IAM unavailable.');
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[Verify Delivery] Error:', error);
     sendJson(res, 400, { success: false, message: error.message || 'Verification failure' });
   }
 });
@@ -1939,10 +1948,11 @@ apiRouter.post('/verify/confirm-received', requireAuth, verificationLimiter, asy
       verificationMethod: txResult.verificationMethod,
     });
   } catch (error: any) {
-    console.error('[Confirm Received] Error:', error);
     if (isCredentialOrPermissionError(error)) {
+      console.warn('[Confirm Received] Admin Firestore credentials/IAM unavailable.');
       return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
     }
+    console.error('[Confirm Received] Error:', error);
     return sendJson(res, 500, { success: false, message: error.message || 'Failed to confirm receipt.' });
   }
 });
@@ -2152,6 +2162,72 @@ apiRouter.post('/admin/dispute-review', requireAuth, async (req: Request, res: R
 // Atomic volunteer acceptance transaction with audit logging & collision prevention
 apiRouter.post('/donations/accept-volunteer', requireAuth, verificationLimiter, handleAcceptVolunteerDonation);
 apiRouter.post('/donations/accept', requireAuth, verificationLimiter, handleAcceptVolunteerDonation);
+
+// POST /api/donations/:donationId/purge-expired
+// Removes stored data (doc, private contact, verifications, tracking, image) once a pre-pickup food listing has expired
+apiRouter.post('/donations/:donationId/purge-expired', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user as AuthenticatedUser;
+    const { donationId } = req.params;
+    if (!donationId || typeof donationId !== 'string') {
+      return sendJson(res, 400, { success: false, message: 'donationId is required.' });
+    }
+
+    const firestore = adminDb();
+    const docSnap = await firestore.collection('donations').doc(donationId).get();
+    if (!docSnap.exists) {
+      return sendJson(res, 200, { success: true, purged: false, alreadyRemoved: true, donationId });
+    }
+
+    const data = docSnap.data() || {};
+    const status = String(data.status || '');
+    if (['picked_up', 'in_transit', 'delivered', 'completed'].includes(status)) {
+      return sendJson(res, 409, {
+        success: false,
+        message: 'Collected or delivered rescue records cannot be purged via expiration cleanup.',
+      });
+    }
+
+    const expCheck = isDonationExpired(data as any);
+    if (!expCheck.isExpired) {
+      return sendJson(res, 400, {
+        success: false,
+        message: 'Food donation has not expired yet.',
+      });
+    }
+
+    const isAuthorized =
+      user.role === 'admin' ||
+      data.donorId === user.uid ||
+      data.assignedNgoId === user.uid ||
+      data.assignedVolunteerId === user.uid ||
+      status === 'expired';
+
+    if (!isAuthorized) {
+      return sendJson(res, 403, {
+        success: false,
+        message: 'Forbidden: Only participants or administrators can purge this expired donation.',
+      });
+    }
+
+    await purgeExpiredDonationRecords(firestore, docSnap, expCheck, new Date().toISOString(), {
+      notifyParticipants: status !== 'expired',
+    });
+
+    return sendJson(res, 200, {
+      success: true,
+      purged: true,
+      donationId,
+    });
+  } catch (err: any) {
+    if (isCredentialOrPermissionError(err)) {
+      console.warn('[Purge Expired] Admin Firestore credentials/IAM unavailable.');
+      return sendJson(res, 503, SERVER_NOT_CONFIGURED_RESPONSE);
+    }
+    console.error('[Purge Expired] Error:', err);
+    return sendJson(res, 500, { success: false, message: err?.message || 'Failed to purge expired donation.' });
+  }
+});
 
 // POST /api/uploads/donation-image
 // Authenticated endpoint that validates image upload metadata and returns signed Cloudinary upload parameters

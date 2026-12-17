@@ -238,3 +238,33 @@ export async function handleDonationImageUploadSignature(req: Request, res: Resp
     });
   }
 }
+
+/**
+ * Best-effort removal of a donation image hosted in Cloudinary under resqbite/donations
+ * when an expired food listing's stored data is purged.
+ */
+export async function deleteCloudinaryDonationImageByUrl(imageUrl?: string): Promise<boolean> {
+  if (!imageUrl || typeof imageUrl !== 'string') return false;
+  const config = getCloudinaryConfig();
+  if (!config.configured) return false;
+
+  try {
+    // Match .../upload/(v12345/)?(resqbite/donations/<id>).(jpg|jpeg|png|webp)
+    const match = imageUrl.match(/\/upload\/(?:v\d+\/)?(resqbite\/donations\/[a-zA-Z0-9_-]+)(?:\.[a-zA-Z0-9]+)?/);
+    if (!match || !match[1]) return false;
+
+    cloudinary.config({
+      cloud_name: config.cloudName,
+      api_key: config.apiKey,
+      api_secret: config.apiSecret,
+      secure: true,
+    });
+
+    const result = await cloudinary.uploader.destroy(match[1], { resource_type: 'image' });
+    return result?.result === 'ok' || result?.result === 'not found';
+  } catch (err: any) {
+    console.warn('[Cloudinary Cleanup] Could not delete expired donation image:', err?.message || err);
+    return false;
+  }
+}
+

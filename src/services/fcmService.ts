@@ -486,6 +486,9 @@ export async function dispatchFcmToNearbyVolunteers(
     if (response.ok) {
       const result = await response.json();
       sentCount = result.sentCount || eligiblePushRecipients.length;
+    } else if (response.status === 503) {
+      // Server lacks Firebase Admin credentials/IAM in preview; local browser notification fallback below still runs
+      console.info('[FCM] Server push dispatch skipped (Admin SDK not configured).');
     } else {
       errors++;
     }
@@ -596,6 +599,9 @@ export async function dispatchDonationLifecyclePush(
     if (response.ok) {
       const res = await response.json();
       return { success: true, sentCount: res.sentCount || 1 };
+    }
+    if (response.status === 503) {
+      console.info('[FCM Lifecycle] Server push dispatch skipped (Admin SDK not configured).');
     }
   } catch (err) {
     console.warn('[FCM Lifecycle] Push notification error:', err);

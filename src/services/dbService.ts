@@ -80,7 +80,17 @@ export function subscribeDonations(
       (snapshot) => {
         const items: Donation[] = [];
         snapshot.forEach((docSnap) => {
-          items.push({ id: docSnap.id, ...docSnap.data() } as Donation);
+          const item = { id: docSnap.id, ...docSnap.data() } as Donation;
+          if (
+            ['available', 'requested', 'accepted', 'scheduled', 'expired'].includes(item.status) &&
+            isDonationExpired(item).isExpired
+          ) {
+            const uid = auth.currentUser?.uid;
+            if (uid && (item.donorId === uid || item.assignedNgoId === uid || item.assignedVolunteerId === uid)) {
+              purgeExpiredDonationData(item, uid).catch(() => {});
+            }
+          }
+          items.push(item);
         });
         callback(items);
       },
@@ -91,6 +101,62 @@ export function subscribeDonations(
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+const purgedDonationIdsInSession = new Set<string>();
+
+/**
+ * Removes stored Firestore data (donation doc + private contact subcollection) after a pre-pickup food listing expires.
+ * Uses the trusted backend purge endpoint first, with a direct client Firestore cleanup fallback for the owning donor.
+ */
+export async function purgeExpiredDonationData(
+  donation: Donation,
+  currentUid?: string
+): Promise<boolean> {
+  if (!donation?.id || purgedDonationIdsInSession.has(donation.id)) {
+    return false;
+  }
+  if (['picked_up', 'in_transit', 'delivered', 'completed'].includes(donation.status)) {
+    return false;
+  }
+  if (!isDonationExpired(donation).isExpired) {
+    return false;
+  }
+
+  purgedDonationIdsInSession.add(donation.id);
+
+  try {
+    const idToken = await auth.currentUser?.getIdToken().catch(() => null);
+    if (idToken) {
+      const resp = await fetch(`/api/donations/${encodeURIComponent(donation.id)}/purge-expired`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+      if (resp.ok) {
+        return true;
+      }
+    }
+  } catch {
+    // Fall back to direct donor Firestore cleanup when server endpoint is unavailable
+  }
+
+  if (currentUid && donation.donorId === currentUid) {
+    try {
+      await deleteDoc(doc(db, 'donations', donation.id, 'private', 'contact')).catch(() => {});
+      await deleteDoc(doc(db, 'donations', donation.id));
+      return true;
+    } catch (err) {
+      purgedDonationIdsInSession.delete(donation.id);
+      console.warn(`[dbService] Could not delete expired donation ${donation.id}:`, err);
+      return false;
+    }
+  }
+
+  purgedDonationIdsInSession.delete(donation.id);
+  return false;
 }
 
 /**
@@ -516,7 +582,6 @@ export async function acceptDonationByVolunteer(
       ];
       tx.update(donationRef, {
         status: nextStatus,
-        deliveryStatus: 'volunteer_assigned',
         assignedVolunteerId: volunteerUid,
         assignedVolunteerName: volunteerName,
         assignedVolunteerPhone: volunteerPhone || '',
@@ -530,7 +595,7 @@ export async function acceptDonationByVolunteer(
         volRef,
         {
           userId: volunteerUid,
-          fullName: volunteerName,
+          fullName: volunteerName || 'Volunteer Courier',
           activeAssignmentId: donationId,
           updatedAt: now,
         },
@@ -543,6 +608,7 @@ export async function acceptDonationByVolunteer(
         donation: {
           ...donation,
           status: nextStatus,
+          deliveryStatus: 'volunteer_assigned' as const,
           assignedVolunteerId: volunteerUid,
           assignedVolunteerName: volunteerName,
           assignedVolunteerPhone: volunteerPhone || '',
@@ -552,6 +618,9 @@ export async function acceptDonationByVolunteer(
     });
 
     // Note: in-app notifications creation is server-only per firestore.rules (created atomically by /api/donations/accept-volunteer).
+    if (result.code === 'EXPIRED') {
+      purgeExpiredDonationData({ id: donationId, status: 'available' } as Donation, volunteerUid).catch(() => {});
+    }
     return result;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -730,19 +799,12 @@ export async function transitionCollectionStatus(
         timeline: updatedTimeline,
       };
 
-      if (nextStatus === 'in_transit') {
-        updates.deliveryStatus = 'out_for_delivery';
-      } else if (nextStatus === 'available' || nextStatus === 'requested') {
-        updates.deliveryStatus = 'pending_assignment';
-      } else if ((nextStatus as string) === 'picked_up') {
+      if ((nextStatus as string) === 'picked_up') {
         updates.pickedUpAt = now;
-        updates.deliveryStatus = 'pickup_completed';
       } else if ((nextStatus as string) === 'delivered') {
         updates.deliveredAt = now;
-        updates.deliveryStatus = 'otp_verified';
       } else if ((nextStatus as string) === 'completed') {
         updates.completedAt = now;
-        updates.deliveryStatus = 'completed';
       }
 
       tx.update(donationRef, sanitizeForFirestore(updates));
